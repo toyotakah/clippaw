@@ -1,0 +1,30 @@
+# Changelog
+
+## 1.1.0 — 2026-12-18
+
+- In-app updater: ClipPaw checks GitHub Releases on launch and once every
+  24 hours (Settings → About → "自動でアップデートを確認", on by default)
+- "アップデートを確認…" in the menu bar menu and in Settings → About
+  (shows the current version and when it last checked)
+- "今すぐ更新" downloads the new version, verifies its SHA-256 checksum,
+  replaces the app in place and restarts it; if anything fails the current
+  version is kept
+- Releases are now built and published by GitHub Actions (ZIP + DMG +
+  SHA256SUMS.txt)
+
+## 1.0.0 — 2026-12-18
+
+First release.
+
+- Clipboard history (text / links / images / files / colors) with full-text
+  search, including OCR text inside images
+- Panel opens at the cursor; ⇧⌘V hold-and-tap one-handed pick & paste
+- Multi-select paste (⇧↑↓), pinning (⌘P), preview panel
+- Snippets with folders, placeholders, iCloud Drive sync, JSON import/export
+- Edit before pasting: text transforms, image markup/crop/pixelate/resize/
+  format conversion, color conversion (HEX/RGB/HSL/OKLCH)
+- Screen text capture OCR (⌃⌘S), screen color picker (⌃⌘C),
+  resume editing (⇧⌘E), edit selected text, ⌘C+C to edit
+- Temporary history mode, per-app recording modes, encrypted local history
+- Statistics (opens / pastes), appearance & font size settings
+- One-click migration from Clipy (snippets + history)

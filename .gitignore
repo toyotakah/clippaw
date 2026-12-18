@@ -1,0 +1,10 @@
+.build/
+ClipPaw.app/
+dist/
+build.log
+package.log
+*.dmg
+.DS_Store
+SPEC*.md
+PACO-BASELINE.md
+claude-*.log

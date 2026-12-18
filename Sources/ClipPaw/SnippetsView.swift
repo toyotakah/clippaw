@@ -1,0 +1,219 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+/// Snippet manager: folders, CRUD, import/export.
+@MainActor struct SnippetsView: View {
+    @ObservedObject private var state = AppState.shared
+    let close: () -> Void
+
+    @PawState private var selection: UUID?
+    @PawState private var name = ""
+    @PawState private var folder = ""
+    @PawState private var text = ""
+    @PawState private var dirty = false
+
+    private let startWithNew: Bool
+    /// Folder for the snippet created by `startWithNew` (nil = folder of the current selection).
+    private let newFolder: String?
+
+    init(initialSelection: UUID?, startWithNew: Bool, newFolder: String? = nil, close: @escaping () -> Void) {
+        self.close = close
+        self.startWithNew = startWithNew
+        self.newFolder = newFolder
+        _selection = PawState(initialValue: initialSelection)
+    }
+
+    private struct FolderGroup: Identifiable {
+        let folder: String
+        let snippets: [Snippet]
+        var id: String { folder }
+    }
+
+    private var groups: [FolderGroup] {
+        let all = state.visibleSnippets
+        var order: [String] = []
+        var map: [String: [Snippet]] = [:]
+        for s in all {
+            if map[s.folder] == nil { order.append(s.folder) }
+            map[s.folder, default: []].append(s)
+        }
+        return order.map { FolderGroup(folder: $0, snippets: map[$0] ?? []) }
+    }
+
+    private var selected: Snippet? { selection.flatMap { state.snippet($0) } }
+
+    var body: some View {
+        HSplitView {
+            VStack(spacing: 0) {
+                List(selection: $selection) {
+                    ForEach(groups) { g in
+                        Section(g.folder.isEmpty ? L10n.t("section.noFolder") : g.folder) {
+                            ForEach(g.snippets) { s in
+                                HStack {
+                                    Image(systemName: s.imageFile != nil ? "photo" : (Placeholders.hasPlaceholders(s.text) ? "curlybraces" : "text.alignleft"))
+                                        .foregroundStyle(.secondary)
+                                    Text(s.name.isEmpty ? L10n.t("snip.untitled") : s.name).lineLimit(1)
+                                }
+                                .tag(s.id)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
+                Divider()
+                HStack(spacing: 6) {
+                    Button { newSnippet() } label: { Image(systemName: "plus") }
+                        .help(L10n.t("snip.new"))
+                    Button { deleteSelected() } label: { Image(systemName: "minus") }
+                        .disabled(selected == nil)
+                        .help(L10n.t("action.delete"))
+                    Spacer()
+                    EllipsisMenu(symbol: "ellipsis.circle") {
+                        Button(L10n.t("snip.import")) { importJSON() }
+                        Button(L10n.t("snip.export")) { exportJSON() }
+                        Button(L10n.t("clipy.button")) { ClipyMigration.start() }
+                        if Prefs.shared.iCloudSync {
+                            Button(L10n.t("snip.syncNow")) { AppState.shared.syncICloud(userInitiated: true) }
+                        }
+                    }
+                }
+                .buttonStyle(.borderless)
+                .padding(8)
+            }
+            .frame(minWidth: 220, idealWidth: 250, maxWidth: 360)
+
+            editor
+                .frame(minWidth: 420)
+        }
+        .onAppear {
+            if startWithNew { newSnippet(in: newFolder) } else { load(selection) }
+        }
+        .onChange(of: selection) { _, newValue in load(newValue) }
+    }
+
+    @ViewBuilder private var editor: some View {
+        if let s = selected {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    TextField(L10n.t("snip.name"), text: $name)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: name) { _, _ in dirty = true }
+                    TextField(L10n.t("snip.folder"), text: $folder)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 150)
+                        .onChange(of: folder) { _, _ in dirty = true }
+                    EllipsisMenu(symbol: "folder") {
+                        ForEach(state.snippetFolders, id: \.self) { f in
+                            Button(f) { folder = f }
+                        }
+                    }
+                    .disabled(state.snippetFolders.isEmpty)
+                }
+                if let f = s.imageFile, let img = ImageStore.image(f) {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .underPageBackgroundColor))
+                } else {
+                    TextEditor(text: $text)
+                        .font(.system(size: 13, design: .monospaced))
+                        .border(Color.primary.opacity(0.1))
+                        .onChange(of: text) { _, _ in dirty = true }
+                    Text(L10n.t("snip.placeholderHelp"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    if dirty { Text(L10n.t("snip.unsaved")).font(.caption).foregroundStyle(.orange) }
+                    Spacer()
+                    Button(L10n.t("common.save")) { save() }
+                        .keyboardShortcut("s", modifiers: .command)
+                        .disabled(!dirty)
+                    Button(L10n.t("action.paste")) {
+                        save()
+                        guard let current = state.snippet(s.id) else { return }
+                        close()
+                        AppController.shared.deliver(rows: [.snippet(current)], copyOnly: false, target: nil)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(14)
+        } else {
+            VStack(spacing: 10) {
+                Image(systemName: "text.badge.star").font(.system(size: 36)).foregroundStyle(.tertiary)
+                Text(L10n.t("snip.empty")).foregroundStyle(.secondary)
+                Button(L10n.t("snip.new")) { newSnippet() }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // MARK: Actions
+
+    private func load(_ id: UUID?) {
+        guard let id, let s = state.snippet(id) else {
+            name = ""; folder = ""; text = ""
+            mainAfter(0) { dirty = false }
+            return
+        }
+        name = s.name
+        folder = s.folder
+        text = s.text
+        // onChange handlers fire after this; reset dirty afterwards.
+        mainAfter(0.05) { dirty = false }
+    }
+
+    private func save() {
+        guard let s = selected else { return }
+        var updated = s
+        updated.name = name.trimmingCharacters(in: .whitespaces)
+        updated.folder = folder.trimmingCharacters(in: .whitespaces)
+        if s.imageFile == nil { updated.text = text }
+        state.saveSnippet(updated)
+        dirty = false
+    }
+
+    private func newSnippet(in folderOverride: String? = nil) {
+        if dirty { save() }
+        let s = Snippet(name: L10n.t("snip.newName"), folder: folderOverride ?? selected?.folder ?? "", text: "")
+        state.saveSnippet(s)
+        selection = s.id
+        load(s.id)
+    }
+
+    private func deleteSelected() {
+        guard let s = selected else { return }
+        state.deleteSnippets([s.id])
+        selection = state.visibleSnippets.first?.id
+    }
+
+    private func importJSON() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let n = try state.importSnippets(from: url)
+            HUD.show(L10n.f("hud.imported", n))
+        } catch {
+            HUD.show(L10n.t("hud.importFailed") + " " + error.localizedDescription, symbol: "exclamationmark.triangle")
+        }
+    }
+
+    private func exportJSON() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "clippaw-snippets.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try state.exportSnippets(to: url)
+            HUD.show(L10n.t("hud.exported"))
+        } catch {
+            HUD.show(error.localizedDescription, symbol: "exclamationmark.triangle")
+        }
+    }
+}

@@ -1,0 +1,628 @@
+import AppKit
+import Combine
+
+struct SourceInfo {
+    var name: String?
+    var bundleID: String?
+
+    static let clipPaw = SourceInfo(name: "ClipPaw", bundleID: "app.clippaw.mac")
+}
+
+/// Single source of truth for history + snippets.
+@MainActor final class AppState: ObservableObject {
+    static let shared = AppState()
+
+    /// Sorted by `updatedAt`, newest first.
+    @Published private(set) var items: [ClipItem] = []
+    /// Includes tombstones (isDeleted) for sync; use `visibleSnippets` for UI.
+    @Published private(set) var snippets: [Snippet] = []
+
+    let prefs = Prefs.shared
+    let persistence = Persistence()
+
+    /// Temporary history mode: `items` is a separate in-memory history that is
+    /// never written to disk; the normal history waits in `stashedItems`.
+    @Published private(set) var temporaryMode = false
+    private var stashedItems: [ClipItem] = []
+
+    private var historySaveToken = 0
+    private var snippetSaveToken = 0
+    private var syncToken = 0
+
+    private init() {}
+
+    var visibleSnippets: [Snippet] {
+        snippets.filter { !$0.isDeleted }
+            .sorted {
+                if $0.folder != $1.folder { return $0.folder.localizedStandardCompare($1.folder) == .orderedAscending }
+                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
+    }
+
+    /// Named folders: those used by snippets plus explicitly created (possibly empty) ones.
+    var snippetFolders: [String] {
+        var set = Set(visibleSnippets.map { $0.folder }.filter { !$0.isEmpty })
+        set.formUnion(prefs.snippetFolderNames.filter { !$0.isEmpty })
+        return set.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    func snippetCount(inFolder folder: String) -> Int {
+        visibleSnippets.filter { $0.folder == folder }.count
+    }
+
+    /// The normal (persistent) history, also while temporary mode is on.
+    private var persistentItems: [ClipItem] { temporaryMode ? stashedItems : items }
+
+    // MARK: Load / save
+
+    func load() {
+        items = (persistence.load([ClipItem].self, from: AppPaths.historyFile) ?? [])
+            .sorted { $0.updatedAt > $1.updatedAt }
+        snippets = persistence.load([Snippet].self, from: AppPaths.snippetsFile) ?? []
+        seedSampleSnippetsIfNeeded()
+        prune()
+        var referenced = Set(items.compactMap { $0.imageFile })
+        referenced.formUnion(snippets.compactMap { $0.imageFile })
+        ImageStore.removeOrphans(referenced: referenced)
+        FaviconStore.removeOrphans(referenced: Set(items.compactMap { $0.faviconFile }))
+    }
+
+    private func scheduleHistorySave() {
+        // Temporary-mode changes are never persisted (the stashed history is unchanged).
+        guard !temporaryMode else { return }
+        historySaveToken += 1
+        let t = historySaveToken
+        mainAfter(0.5) { [weak self] in
+            guard let self, self.historySaveToken == t else { return }
+            self.persistence.save(self.persistentItems, to: AppPaths.historyFile)
+        }
+    }
+
+    // MARK: Temporary history mode
+
+    func setTemporaryMode(_ on: Bool) {
+        guard on != temporaryMode else { return }
+        if on {
+            persistence.save(items, to: AppPaths.historyFile)
+            stashedItems = items
+            temporaryMode = true
+            items = []
+        } else {
+            // Discard the temporary history (and its images) and bring the normal one back.
+            let stashedImages = Set(stashedItems.compactMap { $0.imageFile })
+            for item in items where !stashedImages.contains(item.imageFile ?? "") {
+                ImageStore.delete(item.imageFile)
+            }
+            temporaryMode = false
+            items = stashedItems
+            stashedItems = []
+            prune()
+        }
+    }
+
+    // MARK: Sample snippets (first run)
+
+    private func seedSampleSnippetsIfNeeded() {
+        guard !prefs.sampleSnippetsSeeded else { return }
+        prefs.sampleSnippetsSeeded = true
+        guard snippets.isEmpty else { return }
+        let folder = L10n.t("sample.folder")
+        let samples: [(String, String)] = [
+            (L10n.t("sample.memo.name"), L10n.t("sample.memo.text")),
+            (L10n.t("sample.greeting.name"), L10n.t("sample.greeting.text")),
+            (L10n.t("sample.thanks.name"), L10n.t("sample.thanks.text")),
+            (L10n.t("sample.stamp.name"), "{{date}} {{time}}"),
+        ]
+        for s in samples {
+            snippets.append(Snippet(name: s.0, folder: folder, text: s.1))
+        }
+        persistence.save(snippets, to: AppPaths.snippetsFile)
+    }
+
+    private func scheduleSnippetSave() {
+        snippetSaveToken += 1
+        let t = snippetSaveToken
+        mainAfter(0.3) { [weak self] in
+            guard let self, self.snippetSaveToken == t else { return }
+            self.persistence.save(self.snippets, to: AppPaths.snippetsFile)
+        }
+        if prefs.iCloudSync {
+            syncToken += 1
+            let s = syncToken
+            mainAfter(1.5) { [weak self] in
+                guard let self, self.syncToken == s else { return }
+                self.syncICloud(userInitiated: false)
+            }
+        }
+    }
+
+    func saveAllNow() {
+        persistence.save(persistentItems, to: AppPaths.historyFile)
+        persistence.save(snippets, to: AppPaths.snippetsFile)
+        persistence.flush()
+    }
+
+    // MARK: Ingest
+
+    func item(_ id: UUID) -> ClipItem? { items.first { $0.id == id } }
+
+    /// Records copied text (classified as text / link / color). Returns the resulting item.
+    @discardableResult
+    func ingestText(_ text: String, source: SourceInfo) -> ClipItem? {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard text.utf8.count <= 5_000_000 else { return nil }
+        let kind = ClipClassifier.kind(for: text)
+        let stored = kind == .text ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = ClipItem(kind: kind, text: stored,
+                                 sourceAppName: source.name, sourceBundleID: source.bundleID,
+                                 contentHash: ContentHash.forText(stored))
+        return insertOrBump(candidate)
+    }
+
+    @discardableResult
+    func ingestFiles(_ urls: [URL], source: SourceInfo) -> ClipItem? {
+        let paths = urls.map { $0.path }
+        guard !paths.isEmpty else { return nil }
+        let candidate = ClipItem(kind: .file, filePaths: paths,
+                                 sourceAppName: source.name, sourceBundleID: source.bundleID,
+                                 contentHash: ContentHash.forFiles(paths))
+        return insertOrBump(candidate)
+    }
+
+    /// Image data of any format; normalized to PNG off the main thread.
+    func ingestImageData(_ data: Data, source: SourceInfo, completion: (@MainActor (ClipItem?) -> Void)? = nil) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let norm = ImageStore.normalizeToPNG(data) else {
+                onMain { completion?(nil) }
+                return
+            }
+            let hash = ContentHash.forImageData(norm.png)
+            onMain {
+                let item = AppState.shared.finishImageIngest(png: norm.png, width: norm.width, height: norm.height,
+                                                             hash: hash, source: source)
+                completion?(item)
+            }
+        }
+    }
+
+    func ingestImageFile(_ url: URL, source: SourceInfo) {
+        DispatchQueue.global(qos: .utility).async {
+            guard let data = try? Data(contentsOf: url) else { return }
+            onMain { AppState.shared.ingestImageData(data, source: source) }
+        }
+    }
+
+    private func finishImageIngest(png: Data, width: Int, height: Int, hash: String, source: SourceInfo) -> ClipItem? {
+        if let existing = items.firstIndex(where: { $0.contentHash == hash }) {
+            return bump(at: existing, source: source)
+        }
+        guard let file = ImageStore.save(png: png) else { return nil }
+        let candidate = ClipItem(kind: .image, imageFile: file, imageWidth: width, imageHeight: height,
+                                 sourceAppName: source.name, sourceBundleID: source.bundleID,
+                                 contentHash: hash)
+        return insertOrBump(candidate)
+    }
+
+    private func insertOrBump(_ candidate: ClipItem) -> ClipItem? {
+        if let idx = items.firstIndex(where: { $0.contentHash == candidate.contentHash }) {
+            if candidate.imageFile != items[idx].imageFile { ImageStore.delete(candidate.imageFile) }
+            return bump(at: idx, source: SourceInfo(name: candidate.sourceAppName, bundleID: candidate.sourceBundleID))
+        }
+        items.insert(candidate, at: 0)
+        prune()
+        scheduleHistorySave()
+        enrich(candidate)
+        return candidate
+    }
+
+    @discardableResult
+    private func bump(at idx: Int, source: SourceInfo?) -> ClipItem {
+        var item = items.remove(at: idx)
+        item.updatedAt = Date()
+        if let source, source.name != nil {
+            item.sourceAppName = source.name
+            item.sourceBundleID = source.bundleID
+        }
+        items.insert(item, at: 0)
+        scheduleHistorySave()
+        return item
+    }
+
+    /// Moves an item to the top (used when pasting from ClipPaw).
+    func bump(_ id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        bump(at: idx, source: nil)
+    }
+
+    // MARK: Background enrichment (OCR, link titles)
+
+    private func enrich(_ item: ClipItem) {
+        let id = item.id
+        switch item.kind {
+        case .image:
+            guard prefs.ocrCopiedImages, let file = item.imageFile else { return }
+            let url = ImageStore.url(for: file)
+            DispatchQueue.global(qos: .utility).async {
+                let text = OCRService.recognize(fileURL: url)
+                onMain { AppState.shared.setOCRText(text, for: id) }
+            }
+        case .link:
+            guard prefs.fetchLinkTitles, let s = item.text, let url = URL(string: s) else { return }
+            LinkTitleFetcher.fetch(url) { meta in
+                if let title = meta.title {
+                    onMain { AppState.shared.setLinkTitle(title, for: id) }
+                }
+                // Cached per page host (icons are often served from a shared CDN host).
+                guard let iconURL = meta.iconURL, let host = url.host, !host.isEmpty else { return }
+                let name = FaviconStore.fileName(forHost: host)
+                if FaviconStore.exists(name) {
+                    onMain { AppState.shared.setFavicon(name, for: id) }
+                    return
+                }
+                LinkTitleFetcher.fetchIcon(iconURL) { data in
+                    guard let data, FaviconStore.save(iconData: data, name: name) else { return }
+                    onMain { AppState.shared.setFavicon(name, for: id) }
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func setFavicon(_ name: String, for id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].faviconFile = name
+        scheduleHistorySave()
+    }
+
+    private func setOCRText(_ text: String, for id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        items[idx].ocrText = trimmed.isEmpty ? nil : trimmed
+        scheduleHistorySave()
+    }
+
+    private func setLinkTitle(_ title: String, for id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].linkTitle = title
+        scheduleHistorySave()
+    }
+
+    // MARK: Mutations
+
+    func togglePin(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let set = Set(ids)
+        // If any selected item is unpinned, pin all; otherwise unpin all.
+        let pin = items.contains { set.contains($0.id) && !$0.pinned }
+        for i in items.indices where set.contains(items[i].id) {
+            items[i].pinned = pin
+        }
+        prune()
+        scheduleHistorySave()
+    }
+
+    func delete(_ ids: [UUID]) {
+        let set = Set(ids)
+        for item in items where set.contains(item.id) {
+            ImageStore.delete(item.imageFile)
+        }
+        items.removeAll { set.contains($0.id) }
+        scheduleHistorySave()
+    }
+
+    func updateText(_ id: UUID, text: String) {
+        guard let idx = items.firstIndex(where: { $0.id == id }),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let hash = ContentHash.forText(text)
+        if let dup = items.firstIndex(where: { $0.contentHash == hash && $0.id != id }) {
+            // Editing into an existing value: drop the duplicate (keep pin if any).
+            if items[dup].pinned { items[idx].pinned = true }
+            ImageStore.delete(items[dup].imageFile)
+            items.remove(at: dup)
+        }
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        items[i].text = text
+        items[i].kind = ClipClassifier.kind(for: text)
+        items[i].contentHash = hash
+        items[i].linkTitle = nil
+        items[i].faviconFile = nil
+        items[i].updatedAt = Date()
+        let updated = items.remove(at: i)
+        items.insert(updated, at: 0)
+        scheduleHistorySave()
+        enrich(updated)
+    }
+
+    func updateImage(_ id: UUID, png: Data, width: Int, height: Int) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        let oldFile = items[idx].imageFile
+        guard let file = ImageStore.save(png: png) else { return }
+        ImageStore.delete(oldFile)
+        items[idx].imageFile = file
+        items[idx].imageWidth = width
+        items[idx].imageHeight = height
+        items[idx].contentHash = ContentHash.forImageData(png)
+        items[idx].ocrText = nil
+        items[idx].updatedAt = Date()
+        let updated = items.remove(at: idx)
+        items.insert(updated, at: 0)
+        scheduleHistorySave()
+        enrich(updated)
+    }
+
+    /// Adds imported history items (e.g. from Clipy; image files already saved), keeping their
+    /// timestamps. Items whose content hash is already in the history are dropped; retention
+    /// limits are applied afterwards. No OCR / link-title fetching is started for them.
+    func importHistoryItems(_ incoming: [ClipItem]) -> (added: Int, duplicates: Int, pruned: Int) {
+        guard !temporaryMode else {
+            incoming.forEach { ImageStore.delete($0.imageFile) }
+            return (0, 0, 0)
+        }
+        var known = Set(items.map { $0.contentHash })
+        var fresh: [ClipItem] = []
+        var duplicates = 0
+        for item in incoming {
+            if known.contains(item.contentHash) {
+                ImageStore.delete(item.imageFile)
+                duplicates += 1
+                continue
+            }
+            known.insert(item.contentHash)
+            fresh.append(item)
+        }
+        guard !fresh.isEmpty else { return (0, duplicates, 0) }
+        items = (items + fresh).sorted { $0.updatedAt > $1.updatedAt }
+        let freshIDs = Set(fresh.map { $0.id })
+        prune()
+        let kept = items.filter { freshIDs.contains($0.id) }.count
+        scheduleHistorySave()
+        return (kept, duplicates, fresh.count - kept)
+    }
+
+    func clearHistory(keepPinned: Bool) {
+        let removed = items.filter { !(keepPinned && $0.pinned) }
+        removed.forEach { ImageStore.delete($0.imageFile) }
+        let removedIDs = Set(removed.map { $0.id })
+        items.removeAll { removedIDs.contains($0.id) }
+        scheduleHistorySave()
+    }
+
+    func prune() {
+        let result = Retention.prune(items, policy: prefs.retentionPolicy)
+        guard !result.removed.isEmpty else { return }
+        result.removed.forEach { ImageStore.delete($0.imageFile) }
+        items = result.kept
+        scheduleHistorySave()
+    }
+
+    // MARK: Payloads
+
+    func payload(for item: ClipItem) -> PastePayload? {
+        switch item.kind {
+        case .text, .link, .color:
+            guard let t = item.text else { return nil }
+            return PastePayload.text(t)
+        case .image:
+            guard let f = item.imageFile, let data = ImageStore.data(f) else { return nil }
+            return .image(data)
+        case .file:
+            let urls = (item.filePaths ?? []).map { URL(fileURLWithPath: $0) }
+            return urls.isEmpty ? nil : .files(urls)
+        }
+    }
+
+    // MARK: Snippets
+
+    func snippet(_ id: UUID) -> Snippet? { snippets.first { $0.id == id && !$0.isDeleted } }
+
+    func saveSnippet(_ snippet: Snippet) {
+        var s = snippet
+        s.updatedAt = Date()
+        if let idx = snippets.firstIndex(where: { $0.id == s.id }) {
+            snippets[idx] = s
+        } else {
+            snippets.append(s)
+        }
+        scheduleSnippetSave()
+    }
+
+    func deleteSnippets(_ ids: [UUID]) {
+        let set = Set(ids)
+        for i in snippets.indices where set.contains(snippets[i].id) {
+            ImageStore.delete(snippets[i].imageFile)
+            snippets[i].isDeleted = true
+            snippets[i].imageFile = nil
+            snippets[i].text = ""
+            snippets[i].updatedAt = Date()
+        }
+        scheduleSnippetSave()
+    }
+
+    /// Adds an (empty) named snippet folder. Returns false if the name is empty or taken.
+    @discardableResult
+    func createSnippetFolder(_ raw: String) -> Bool {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !snippetFolders.contains(name) else { return false }
+        prefs.snippetFolderNames.append(name)
+        objectWillChange.send()
+        return true
+    }
+
+    /// Removes a folder; its snippets are kept and moved to "No Folder".
+    func deleteSnippetFolder(_ name: String) {
+        guard !name.isEmpty else { return }
+        prefs.snippetFolderNames.removeAll { $0 == name }
+        var changed = false
+        for i in snippets.indices where snippets[i].folder == name && !snippets[i].isDeleted {
+            snippets[i].folder = ""
+            snippets[i].updatedAt = Date()
+            changed = true
+        }
+        if changed { scheduleSnippetSave() } else { objectWillChange.send() }
+    }
+
+    /// Adds imported folders + snippets (e.g. from Clipy). A snippet with the same
+    /// folder + name + text as an existing one is skipped. Returns counts.
+    func importSnippetFolders(_ folders: [ImportedSnippetFolder]) -> (foldersCreated: Int, added: Int, skipped: Int) {
+        var knownFolders = Set(snippetFolders)
+        var keys = Set(visibleSnippets.map { AppState.snippetKey($0.folder, $0.name, $0.text) })
+        var usedIDs = Set(snippets.map { $0.id })
+        var created = 0, added = 0, skipped = 0
+        for f in folders {
+            let folder = f.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !folder.isEmpty, !knownFolders.contains(folder) {
+                knownFolders.insert(folder)
+                prefs.snippetFolderNames.append(folder)
+                created += 1
+            }
+            for s in f.snippets {
+                let key = AppState.snippetKey(folder, s.name, s.text)
+                if keys.contains(key) { skipped += 1; continue }
+                keys.insert(key)
+                var id = UUID()
+                if let source = s.sourceID.flatMap({ UUID(uuidString: $0) }), !usedIDs.contains(source) { id = source }
+                usedIDs.insert(id)
+                snippets.append(Snippet(id: id, name: s.name, folder: folder, text: s.text))
+                added += 1
+            }
+        }
+        if added > 0 {
+            scheduleSnippetSave()
+        } else if created > 0 {
+            objectWillChange.send()
+        }
+        return (created, added, skipped)
+    }
+
+    private static func snippetKey(_ folder: String, _ name: String, _ text: String) -> String {
+        [folder, name, text].joined(separator: "\u{1F}")
+    }
+
+    /// Creates a snippet from a history item (text or image).
+    @discardableResult
+    func createSnippet(from item: ClipItem) -> Snippet? {
+        switch item.kind {
+        case .image:
+            guard let f = item.imageFile, let data = ImageStore.data(f) else { return nil }
+            let id = UUID()
+            guard let name = ImageStore.save(png: data, name: "snip-\(id.uuidString).png") else { return nil }
+            let label = item.ocrText.map { String($0.prefix(30)) } ?? L10n.t("snip.imageDefaultName")
+            let s = Snippet(id: id, name: label.isEmpty ? L10n.t("snip.imageDefaultName") : label, text: "", imageFile: name)
+            saveSnippet(s)
+            return s
+        case .file:
+            let text = (item.filePaths ?? []).joined(separator: "\n")
+            let s = Snippet(name: String(item.previewText.prefix(30)), text: text)
+            saveSnippet(s)
+            return s
+        default:
+            let text = item.text ?? ""
+            let firstLine = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
+            let s = Snippet(name: String(firstLine.trimmingCharacters(in: .whitespaces).prefix(30)), text: text)
+            saveSnippet(s)
+            return s
+        }
+    }
+
+    // MARK: Snippet import / export / sync
+
+    private func transfer(_ s: Snippet) -> SnippetTransfer {
+        SnippetTransfer(id: s.id, name: s.name, folder: s.folder, text: s.text,
+                        imagePNG: s.imageFile.flatMap { ImageStore.data($0) },
+                        createdAt: s.createdAt, updatedAt: s.updatedAt, isDeleted: s.isDeleted)
+    }
+
+    private func snippet(from t: SnippetTransfer) -> Snippet {
+        var s = Snippet(id: t.id, name: t.name, folder: t.folder, text: t.text, imageFile: nil, date: t.createdAt)
+        s.updatedAt = t.updatedAt
+        s.isDeleted = t.isDeleted
+        if let png = t.imagePNG, !t.isDeleted {
+            let name = "snip-\(t.id.uuidString).png"
+            let existing = ImageStore.data(name)
+            if existing != png {
+                ImageStore.save(png: png, name: name)
+                ImageStore.invalidate(name)
+            }
+            s.imageFile = name
+        }
+        return s
+    }
+
+    func exportArchive(includeDeleted: Bool = false) -> SnippetArchive {
+        let list = snippets.filter { includeDeleted || !$0.isDeleted }.map { transfer($0) }
+        return SnippetArchive(version: 1, exportedAt: Date(), snippets: list)
+    }
+
+    func exportSnippets(to url: URL) throws {
+        let data = try SnippetArchive.encoder().encode(exportArchive())
+        try data.write(to: url, options: .atomic)
+    }
+
+    func importSnippets(from url: URL) throws -> Int {
+        let data = try Data(contentsOf: url)
+        let archive = try SnippetArchive.decoder().decode(SnippetArchive.self, from: data)
+        let merged = SyncMerge.merge(local: snippets.map { transfer($0) }, remote: archive.snippets)
+        snippets = merged.map { snippet(from: $0) }
+        scheduleSnippetSave()
+        return archive.snippets.count
+    }
+
+    static var iCloudRoot: URL {
+        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+    }
+
+    static var iCloudSnippetsFile: URL {
+        iCloudRoot.appendingPathComponent("ClipPaw", isDirectory: true).appendingPathComponent("snippets.json")
+    }
+
+    /// Two-way merge with `~/Library/Mobile Documents/com~apple~CloudDocs/ClipPaw/snippets.json`.
+    func syncICloud(userInitiated: Bool) {
+        guard prefs.iCloudSync else { return }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: AppState.iCloudRoot.path) else {
+            if userInitiated { HUD.show(L10n.t("hud.iCloudMissing"), symbol: "exclamationmark.icloud") }
+            return
+        }
+        let file = AppState.iCloudSnippetsFile
+        let dir = file.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // Evicted (not downloaded) file: request download and try later.
+        let placeholder = dir.appendingPathComponent(".snippets.json.icloud")
+        if !fm.fileExists(atPath: file.path), fm.fileExists(atPath: placeholder.path) {
+            try? fm.startDownloadingUbiquitousItem(at: file)
+            if userInitiated { HUD.show(L10n.t("hud.iCloudDownloading"), symbol: "icloud.and.arrow.down") }
+            return
+        }
+
+        var remote: [SnippetTransfer] = []
+        if fm.fileExists(atPath: file.path) {
+            do {
+                let data = try Data(contentsOf: file)
+                remote = try SnippetArchive.decoder().decode(SnippetArchive.self, from: data).snippets
+            } catch {
+                NSLog("ClipPaw: iCloud snippets unreadable: \(error)")
+                if userInitiated { HUD.show(L10n.t("hud.iCloudError"), symbol: "exclamationmark.icloud") }
+                return // never clobber a file we can't read
+            }
+        }
+        let local = snippets.map { transfer($0) }
+        let merged = SyncMerge.merge(local: local, remote: remote)
+        if merged != local {
+            snippets = merged.map { snippet(from: $0) }
+            persistence.save(snippets, to: AppPaths.snippetsFile)
+        }
+        if merged != remote {
+            do {
+                let archive = SnippetArchive(version: 1, exportedAt: Date(), snippets: merged)
+                try SnippetArchive.encoder().encode(archive).write(to: file, options: .atomic)
+            } catch {
+                NSLog("ClipPaw: iCloud write failed: \(error)")
+                if userInitiated { HUD.show(L10n.t("hud.iCloudError"), symbol: "exclamationmark.icloud") }
+                return
+            }
+        }
+        if userInitiated { HUD.show(L10n.t("hud.iCloudSynced"), symbol: "checkmark.icloud") }
+    }
+}

@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build ClipPaw.app
+        run: bash build-app.sh
+
+      - name: Check version matches tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' ClipPaw.app/Contents/Info.plist)"
+          if [ "$VERSION" != "$APP_VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match app version $APP_VERSION (update VERSION in build-app.sh)"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Package ZIP, DMG and checksums
+        run: |
+          mkdir -p dist
+          ditto -c -k --keepParent ClipPaw.app "dist/ClipPaw-$VERSION-mac.zip"
+
+          STAGE="$RUNNER_TEMP/dmg/ClipPaw"
+          mkdir -p "$STAGE"
+          ditto ClipPaw.app "$STAGE/ClipPaw.app"
+          ln -s /Applications "$STAGE/Applications"
+          cp INSTALL.txt "$STAGE/INSTALL.txt"
+          # hdiutil occasionally fails with "Resource busy" on CI runners: retry.
+          for i in 1 2 3; do
+            hdiutil create -volname "ClipPaw $VERSION" -srcfolder "$STAGE" -ov -format UDZO \
+              "dist/ClipPaw-$VERSION.dmg" && break
+            echo "hdiutil failed (attempt $i), retrying…"
+            sleep 5
+          done
+          test -f "dist/ClipPaw-$VERSION.dmg"
+
+          (cd dist && shasum -a 256 "ClipPaw-$VERSION.dmg" "ClipPaw-$VERSION-mac.zip" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG
+        run: |
+          awk -v v="$VERSION" '
+            /^## / { if (found) exit; if ($2 == v) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          cat notes.md
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if grep -q '[^[:space:]]' notes.md; then
+            NOTES=(--notes-file notes.md)
+          else
+            NOTES=(--generate-notes)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/ClipPaw-$VERSION-mac.zip" \
+            "dist/ClipPaw-$VERSION.dmg" \
+            dist/SHA256SUMS.txt \
+            --title "ClipPaw $VERSION" \
+            --verify-tag \
+            "${NOTES[@]}"
