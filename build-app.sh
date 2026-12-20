@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 ROOT="$(pwd)"
 APP_NAME="ClipPaw"
 BUNDLE_ID="app.clippaw.mac"
-VERSION="1.1.0"
+VERSION="1.1.1"
 BUILD_NUMBER="$(date +%Y%m%d%H%M)"
 INSTALL=0
 
@@ -35,6 +35,7 @@ cp "$BIN" "$APP/Contents/MacOS/$APP_NAME"
 # ---- Icon (never fails the build) ----
 ICON_KEY=""
 ICNS="$ROOT/Resources/AppIcon.icns"
+mkdir -p "$ROOT/Resources"
 if [ ! -f "$ICNS" ]; then
   echo "==> generating icon"
   TMP_ICONSET="$(mktemp -d)/AppIcon.iconset"
@@ -42,8 +43,12 @@ if [ ! -f "$ICNS" ]; then
      && iconutil -c icns "$TMP_ICONSET" -o "$ICNS" >/dev/null 2>&1; then
     echo "    icon generated: Resources/AppIcon.icns"
   else
-    echo "    (icon generation skipped — continuing without a custom icon)"
     rm -f "$ICNS"
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+      echo "::error::icon generation failed — refusing to publish a release without an app icon" >&2
+      exit 1
+    fi
+    echo "    (icon generation skipped — continuing without a custom icon)"
   fi
 fi
 if [ -f "$ICNS" ]; then

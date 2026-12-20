@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1 — 2026-12-19
+
+- アプリアイコンが配布版に入っていなかった問題を修正（Finder / アプリケーション
+  フォルダで汎用アイコンになっていた）。アイコンをリポジトリに同梱し、
+  CIで生成に失敗した場合はリリースを止めるようにした
+
 ## 1.1.0 — 2026-12-18
 
 - In-app updater: ClipPaw checks GitHub Releases on launch and once every

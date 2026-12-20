@@ -3,7 +3,7 @@
 # in ./dist (DMG + ZIP + SHA256SUMS). Output also goes to package.log.
 cd "$(dirname "$0")" || exit 1
 ROOT="$(pwd)"
-VERSION="1.1.0"
+VERSION="1.1.1"
 DIST="$ROOT/dist"
 LOG="$ROOT/package.log"
 
