@@ -49,14 +49,25 @@ import UniformTypeIdentifiers
                 List(selection: $selection) {
                     ForEach(groups) { g in
                         Section(g.folder.isEmpty ? L10n.t("section.noFolder") : g.folder) {
-                            ForEach(g.snippets) { s in
+                            ForEach(Array(g.snippets.enumerated()), id: \.element.id) { index, s in
                                 HStack {
                                     Image(systemName: s.imageFile != nil ? "photo" : (Placeholders.hasPlaceholders(s.text) ? "curlybraces" : "text.alignleft"))
                                         .foregroundStyle(.secondary)
                                     Text(s.name.isEmpty ? L10n.t("snip.untitled") : s.name).lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: "line.3.horizontal")
+                                        .foregroundStyle(.tertiary)
+                                        .help(L10n.t("snipPage.reorderHelp"))
                                 }
                                 .tag(s.id)
+                                .contextMenu {
+                                    Button(L10n.t("snip.moveUp")) { state.moveSnippet(s.id, by: -1) }
+                                        .disabled(index == 0)
+                                    Button(L10n.t("snip.moveDown")) { state.moveSnippet(s.id, by: 1) }
+                                        .disabled(index == g.snippets.count - 1)
+                                }
                             }
+                            .onMove { state.moveSnippets(inFolder: g.folder, from: $0, to: $1) }
                         }
                     }
                 }

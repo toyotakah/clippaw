@@ -171,6 +171,114 @@ final class SyncMergeTests: XCTestCase {
     }
 }
 
+final class SnippetOrderingTests: XCTestCase {
+    private func snip(_ name: String, folder: String = "", order: Double? = nil) -> Snippet {
+        Snippet(name: name, folder: folder, text: name, sortOrder: order)
+    }
+
+    func testLegacySnippetsSortByNameWithinFolder() {
+        let sorted = SnippetOrdering.sorted([
+            snip("b", folder: "F"), snip("a", folder: "F"), snip("z"), snip("c", folder: "A"),
+        ])
+        XCTAssertEqual(sorted.map { $0.name }, ["z", "c", "a", "b"])
+    }
+
+    func testManualOrderOverridesNameAndUnorderedGoLast() {
+        let sorted = SnippetOrdering.sorted([
+            snip("a", order: 2048), snip("z", order: 0), snip("m"),
+        ])
+        XCTAssertEqual(sorted.map { $0.name }, ["z", "a", "m"])
+    }
+
+    func testMaterializedPreservesDisplayOrder() {
+        let input = [snip("b", folder: "F"), snip("a", folder: "F"),
+                     snip("x", folder: "F", order: 5000), snip("y")]
+        let out = SnippetOrdering.materialized(input)
+        XCTAssertTrue(out.allSatisfy { $0.sortOrder != nil })
+        // Ordered "x" stays first in F; legacy a/b follow in name order.
+        XCTAssertEqual(SnippetOrdering.sorted(out).map { $0.name }, ["y", "x", "a", "b"])
+        // Already-materialized input is unchanged.
+        XCTAssertEqual(SnippetOrdering.materialized(out), out)
+    }
+
+    func testMaterializedSkipsTombstones() {
+        var dead = snip("dead")
+        dead.isDeleted = true
+        let out = SnippetOrdering.materialized([dead, snip("live")])
+        XCTAssertNil(out.first { $0.name == "dead" }?.sortOrder)
+        XCTAssertNotNil(out.first { $0.name == "live" }?.sortOrder)
+    }
+
+    func testMovedFollowsOnMoveSemantics() {
+        let list = [snip("a", order: 0), snip("b", order: 1), snip("c", order: 2), snip("d", order: 3)]
+        // Drag a below c.
+        XCTAssertEqual(SnippetOrdering.moved(list, from: IndexSet(integer: 0), to: 3).map { $0.name },
+                       ["b", "c", "a", "d"])
+        // Drag d to the top.
+        XCTAssertEqual(SnippetOrdering.moved(list, from: IndexSet(integer: 3), to: 0).map { $0.name },
+                       ["d", "a", "b", "c"])
+        // Dropping back in place is a no-op.
+        XCTAssertEqual(SnippetOrdering.moved(list, from: IndexSet(integer: 1), to: 1).map { $0.name },
+                       ["a", "b", "c", "d"])
+        XCTAssertEqual(SnippetOrdering.moved(list, from: IndexSet(integer: 1), to: 2).map { $0.name },
+                       ["a", "b", "c", "d"])
+    }
+
+    func testOrdersBetweenNeighbours() {
+        XCTAssertEqual(SnippetOrdering.orders(count: 1, after: 0, before: 1024), [512])
+        XCTAssertEqual(SnippetOrdering.orders(count: 2, after: 0, before: 900), [300, 600])
+        XCTAssertEqual(SnippetOrdering.orders(count: 1, after: nil, before: 0), [-1024])
+        XCTAssertEqual(SnippetOrdering.orders(count: 1, after: 0, before: nil), [1024])
+        XCTAssertEqual(SnippetOrdering.orders(count: 2, after: nil, before: nil), [0, 1024])
+        XCTAssertNil(SnippetOrdering.orders(count: 1, after: 1, before: 1))
+    }
+
+    func testPositionAssignmentsOnlyTouchMovedSnippet() {
+        let a = snip("a", order: 0), b = snip("b", order: 1024), c = snip("c", order: 2048)
+        // Final order after dragging c between a and b.
+        let assignments = SnippetOrdering.positionAssignments(final: [a, c, b], movingIDs: [c.id])
+        XCTAssertEqual(assignments, [c.id: 512])
+    }
+
+    func testPositionAssignmentsWithTiedNeighboursStayLocal() {
+        // b and c share a position (two Macs appended before syncing);
+        // d is dragged between them. Only the tied neighbourhood is
+        // renumbered — a keeps its position and is not reassigned.
+        let a = snip("a", order: 0), b = snip("b", order: 1024)
+        let c = snip("c", order: 1024), d = snip("d", order: 2048)
+        let final = [a, b, d, c]
+        let assignments = SnippetOrdering.positionAssignments(final: final, movingIDs: [d.id])
+        XCTAssertNil(assignments[a.id])
+        var applied = final.map { s -> Snippet in
+            var s = s
+            if let order = assignments[s.id] { s.sortOrder = order }
+            return s
+        }
+        applied = SnippetOrdering.sorted(applied)
+        XCTAssertEqual(applied.map { $0.name }, ["a", "b", "d", "c"])
+        let orders = applied.compactMap { $0.sortOrder }
+        XCTAssertEqual(orders, orders.sorted())
+        XCTAssertEqual(Set(orders).count, orders.count)
+    }
+
+    func testSnippetDecodesWithoutSortOrder() throws {
+        // Shape written by versions before manual ordering existed.
+        let json = """
+        {"id":"\(UUID().uuidString)","name":"old","folder":"","text":"hi",
+         "createdAt":0,"updatedAt":0,"isDeleted":false}
+        """
+        let decoded = try JSONDecoder().decode(Snippet.self, from: Data(json.utf8))
+        XCTAssertNil(decoded.sortOrder)
+        XCTAssertEqual(decoded.name, "old")
+
+        var withOrder = snip("new", order: 42)
+        withOrder.updatedAt = withOrder.createdAt
+        let roundTripped = try JSONDecoder().decode(
+            Snippet.self, from: JSONEncoder().encode(withOrder))
+        XCTAssertEqual(roundTripped.sortOrder, 42)
+    }
+}
+
 final class LinkTitleTests: XCTestCase {
     func testParseTitle() {
         XCTAssertEqual(LinkTitleFetcher.parseTitle("<html><head><TITLE lang=en>\n  Hello &amp; World  \n</TITLE></head>"), "Hello & World")

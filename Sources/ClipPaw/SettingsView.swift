@@ -620,7 +620,7 @@ enum RetentionLabels {
     }
 
     @ViewBuilder private func snippetList(_ folder: String) -> some View {
-        let list = state.visibleSnippets.filter { $0.folder == folder }
+        let list = state.visibleSnippets(inFolder: folder)
         if list.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "text.badge.star").font(.system(size: 30)).foregroundStyle(.tertiary)
@@ -631,27 +631,50 @@ enum RetentionLabels {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List {
-                ForEach(list) { s in
-                    HStack(spacing: 8) {
-                        Image(systemName: s.imageFile != nil ? "photo" : (Placeholders.hasPlaceholders(s.text) ? "curlybraces" : "text.alignleft"))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 18)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(s.name.isEmpty ? L10n.t("snip.untitled") : s.name).lineLimit(1)
-                            if s.imageFile == nil {
-                                Text(s.text.split(whereSeparator: { $0.isNewline }).joined(separator: " "))
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            VStack(spacing: 0) {
+                HStack {
+                    Text(L10n.t("snipPage.reorderHelp"))
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                List {
+                    ForEach(Array(list.enumerated()), id: \.element.id) { index, s in
+                        HStack(spacing: 8) {
+                            Image(systemName: "line.3.horizontal")
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 18)
+                            Image(systemName: s.imageFile != nil ? "photo" : (Placeholders.hasPlaceholders(s.text) ? "curlybraces" : "text.alignleft"))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(s.name.isEmpty ? L10n.t("snip.untitled") : s.name).lineLimit(1)
+                                if s.imageFile == nil {
+                                    Text(s.text.split(whereSeparator: { $0.isNewline }).joined(separator: " "))
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
                             }
+                            Spacer()
+                            Button(L10n.t("action.editShort")) {
+                                AppController.shared.showSnippets(select: s.id)
+                            }
+                            .buttonStyle(.borderless)
                         }
-                        Spacer()
-                        Button(L10n.t("action.editShort")) {
-                            AppController.shared.showSnippets(select: s.id)
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { AppController.shared.showSnippets(select: s.id) }
+                        .contextMenu {
+                            Button(L10n.t("action.editShort")) {
+                                AppController.shared.showSnippets(select: s.id)
+                            }
+                            Divider()
+                            Button(L10n.t("snip.moveUp")) { state.moveSnippet(s.id, by: -1) }
+                                .disabled(index == 0)
+                            Button(L10n.t("snip.moveDown")) { state.moveSnippet(s.id, by: 1) }
+                                .disabled(index == list.count - 1)
                         }
-                        .buttonStyle(.borderless)
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { AppController.shared.showSnippets(select: s.id) }
+                    .onMove { state.moveSnippets(inFolder: folder, from: $0, to: $1) }
                 }
             }
         }

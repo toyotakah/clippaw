@@ -13,6 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Run tests
+        run: swift test
+
       - name: Build ClipPaw.app
         run: bash build-app.sh
 

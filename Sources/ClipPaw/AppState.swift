@@ -31,12 +31,13 @@ struct SourceInfo {
 
     private init() {}
 
+    /// In display order: folder name, then manual position within the folder.
     var visibleSnippets: [Snippet] {
-        snippets.filter { !$0.isDeleted }
-            .sorted {
-                if $0.folder != $1.folder { return $0.folder.localizedStandardCompare($1.folder) == .orderedAscending }
-                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-            }
+        SnippetOrdering.sorted(snippets.filter { !$0.isDeleted })
+    }
+
+    func visibleSnippets(inFolder folder: String) -> [Snippet] {
+        visibleSnippets.filter { $0.folder == folder }
     }
 
     /// Named folders: those used by snippets plus explicitly created (possibly empty) ones.
@@ -60,6 +61,7 @@ struct SourceInfo {
             .sorted { $0.updatedAt > $1.updatedAt }
         snippets = persistence.load([Snippet].self, from: AppPaths.snippetsFile) ?? []
         seedSampleSnippetsIfNeeded()
+        materializeSnippetOrder()
         prune()
         var referenced = Set(items.compactMap { $0.imageFile })
         referenced.formUnion(snippets.compactMap { $0.imageFile })
@@ -113,8 +115,9 @@ struct SourceInfo {
             (L10n.t("sample.thanks.name"), L10n.t("sample.thanks.text")),
             (L10n.t("sample.stamp.name"), "{{date}} {{time}}"),
         ]
-        for s in samples {
-            snippets.append(Snippet(name: s.0, folder: folder, text: s.1))
+        for (i, s) in samples.enumerated() {
+            snippets.append(Snippet(name: s.0, folder: folder, text: s.1,
+                                    sortOrder: Double(i) * SnippetOrdering.step))
         }
         persistence.save(snippets, to: AppPaths.snippetsFile)
     }
@@ -416,15 +419,68 @@ struct SourceInfo {
 
     func snippet(_ id: UUID) -> Snippet? { snippets.first { $0.id == id && !$0.isDeleted } }
 
+    /// Assigns a manual position to snippets that lack one (data from before
+    /// manual ordering, or an old import/sync archive), keeping the current
+    /// display order. Positions are assigned without touching `updatedAt`,
+    /// so this alone never wins a sync merge over a real edit.
+    private func materializeSnippetOrder() {
+        let materialized = SnippetOrdering.materialized(snippets)
+        guard materialized != snippets else { return }
+        snippets = materialized
+        scheduleSnippetSave()
+    }
+
     func saveSnippet(_ snippet: Snippet) {
+        materializeSnippetOrder()
         var s = snippet
         s.updatedAt = Date()
         if let idx = snippets.firstIndex(where: { $0.id == s.id }) {
+            if snippets[idx].folder != s.folder {
+                // Moved to another folder: lands at the end of that folder.
+                s.sortOrder = SnippetOrdering.nextOrder(after: visibleSnippets(inFolder: s.folder))
+            } else if s.sortOrder == nil {
+                s.sortOrder = snippets[idx].sortOrder
+            }
             snippets[idx] = s
         } else {
+            if s.sortOrder == nil {
+                s.sortOrder = SnippetOrdering.nextOrder(after: visibleSnippets(inFolder: s.folder))
+            }
             snippets.append(s)
         }
         scheduleSnippetSave()
+    }
+
+    /// Reorders snippets within one folder (drag in a list; `destination`
+    /// follows SwiftUI `onMove` semantics). Only the moved snippets get a
+    /// new position and `updatedAt`, so the change syncs like any edit.
+    func moveSnippets(inFolder folder: String, from offsets: IndexSet, to destination: Int) {
+        materializeSnippetOrder()
+        let list = visibleSnippets(inFolder: folder)
+        let final = SnippetOrdering.moved(list, from: offsets, to: destination)
+        guard final.map({ $0.id }) != list.map({ $0.id }) else { return }
+        let movingIDs = Set(offsets.compactMap { list.indices.contains($0) ? list[$0].id : nil })
+        applySnippetOrders(SnippetOrdering.positionAssignments(final: final, movingIDs: movingIDs))
+        scheduleSnippetSave()
+    }
+
+    /// Moves one snippet up (`delta` -1) or down (`delta` 1) within its folder.
+    func moveSnippet(_ id: UUID, by delta: Int) {
+        guard let snippet = snippet(id) else { return }
+        let list = visibleSnippets(inFolder: snippet.folder)
+        guard let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + delta
+        guard list.indices.contains(target) else { return }
+        moveSnippets(inFolder: snippet.folder, from: IndexSet(integer: idx),
+                     to: delta > 0 ? target + 1 : target)
+    }
+
+    private func applySnippetOrders(_ orderByID: [UUID: Double]) {
+        for i in snippets.indices {
+            guard let order = orderByID[snippets[i].id], snippets[i].sortOrder != order else { continue }
+            snippets[i].sortOrder = order
+            snippets[i].updatedAt = Date()
+        }
     }
 
     func deleteSnippets(_ ids: [UUID]) {
@@ -449,13 +505,19 @@ struct SourceInfo {
         return true
     }
 
-    /// Removes a folder; its snippets are kept and moved to "No Folder".
+    /// Removes a folder; its snippets are kept and moved to "No Folder",
+    /// appended after the snippets already there, keeping their order.
     func deleteSnippetFolder(_ name: String) {
         guard !name.isEmpty else { return }
+        materializeSnippetOrder()
         prefs.snippetFolderNames.removeAll { $0 == name }
+        var next = SnippetOrdering.nextOrder(after: visibleSnippets(inFolder: ""))
         var changed = false
-        for i in snippets.indices where snippets[i].folder == name && !snippets[i].isDeleted {
+        for snippet in visibleSnippets(inFolder: name) {
+            guard let i = snippets.firstIndex(where: { $0.id == snippet.id }) else { continue }
             snippets[i].folder = ""
+            snippets[i].sortOrder = next
+            next += SnippetOrdering.step
             snippets[i].updatedAt = Date()
             changed = true
         }
@@ -465,9 +527,13 @@ struct SourceInfo {
     /// Adds imported folders + snippets (e.g. from Clipy). A snippet with the same
     /// folder + name + text as an existing one is skipped. Returns counts.
     func importSnippetFolders(_ folders: [ImportedSnippetFolder]) -> (foldersCreated: Int, added: Int, skipped: Int) {
+        materializeSnippetOrder()
         var knownFolders = Set(snippetFolders)
         var keys = Set(visibleSnippets.map { AppState.snippetKey($0.folder, $0.name, $0.text) })
         var usedIDs = Set(snippets.map { $0.id })
+        // Imported snippets keep their source order, appended after any
+        // snippets already in the folder.
+        var nextOrderByFolder: [String: Double] = [:]
         var created = 0, added = 0, skipped = 0
         for f in folders {
             let folder = f.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -483,7 +549,11 @@ struct SourceInfo {
                 var id = UUID()
                 if let source = s.sourceID.flatMap({ UUID(uuidString: $0) }), !usedIDs.contains(source) { id = source }
                 usedIDs.insert(id)
-                snippets.append(Snippet(id: id, name: s.name, folder: folder, text: s.text))
+                let order = nextOrderByFolder[folder]
+                    ?? SnippetOrdering.nextOrder(after: visibleSnippets(inFolder: folder))
+                nextOrderByFolder[folder] = order + SnippetOrdering.step
+                snippets.append(Snippet(id: id, name: s.name, folder: folder, text: s.text,
+                                        sortOrder: order))
                 added += 1
             }
         }
@@ -530,11 +600,13 @@ struct SourceInfo {
     private func transfer(_ s: Snippet) -> SnippetTransfer {
         SnippetTransfer(id: s.id, name: s.name, folder: s.folder, text: s.text,
                         imagePNG: s.imageFile.flatMap { ImageStore.data($0) },
-                        createdAt: s.createdAt, updatedAt: s.updatedAt, isDeleted: s.isDeleted)
+                        createdAt: s.createdAt, updatedAt: s.updatedAt, isDeleted: s.isDeleted,
+                        sortOrder: s.sortOrder)
     }
 
     private func snippet(from t: SnippetTransfer) -> Snippet {
-        var s = Snippet(id: t.id, name: t.name, folder: t.folder, text: t.text, imageFile: nil, date: t.createdAt)
+        var s = Snippet(id: t.id, name: t.name, folder: t.folder, text: t.text, imageFile: nil,
+                        date: t.createdAt, sortOrder: t.sortOrder)
         s.updatedAt = t.updatedAt
         s.isDeleted = t.isDeleted
         if let png = t.imagePNG, !t.isDeleted {
@@ -550,7 +622,8 @@ struct SourceInfo {
     }
 
     func exportArchive(includeDeleted: Bool = false) -> SnippetArchive {
-        let list = snippets.filter { includeDeleted || !$0.isDeleted }.map { transfer($0) }
+        let list = SnippetOrdering.sorted(snippets.filter { includeDeleted || !$0.isDeleted })
+            .map { transfer($0) }
         return SnippetArchive(version: 1, exportedAt: Date(), snippets: list)
     }
 
@@ -564,6 +637,7 @@ struct SourceInfo {
         let archive = try SnippetArchive.decoder().decode(SnippetArchive.self, from: data)
         let merged = SyncMerge.merge(local: snippets.map { transfer($0) }, remote: archive.snippets)
         snippets = merged.map { snippet(from: $0) }
+        materializeSnippetOrder()
         scheduleSnippetSave()
         return archive.snippets.count
     }
@@ -611,6 +685,7 @@ struct SourceInfo {
         let merged = SyncMerge.merge(local: local, remote: remote)
         if merged != local {
             snippets = merged.map { snippet(from: $0) }
+            materializeSnippetOrder()
             persistence.save(snippets, to: AppPaths.snippetsFile)
         }
         if merged != remote {

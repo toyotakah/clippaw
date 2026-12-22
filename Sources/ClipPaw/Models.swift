@@ -133,9 +133,14 @@ struct Snippet: Codable, Identifiable, Equatable, SyncRecord {
     var updatedAt: Date
     /// Tombstone so deletions propagate through sync.
     var isDeleted: Bool
+    /// Manual position within its folder (smaller = earlier). Optional so
+    /// data written before manual ordering existed still decodes; nil
+    /// snippets display after ordered ones, sorted by name, until
+    /// `SnippetOrdering.materialized` assigns them a position.
+    var sortOrder: Double?
 
     init(id: UUID = UUID(), name: String, folder: String = "", text: String,
-         imageFile: String? = nil, date: Date = Date()) {
+         imageFile: String? = nil, date: Date = Date(), sortOrder: Double? = nil) {
         self.id = id
         self.name = name
         self.folder = folder
@@ -144,9 +149,143 @@ struct Snippet: Codable, Identifiable, Equatable, SyncRecord {
         self.createdAt = date
         self.updatedAt = date
         self.isDeleted = false
+        self.sortOrder = sortOrder
     }
 
     var searchableText: String { [name, folder, text].joined(separator: "\n") }
+}
+
+/// Display ordering for snippets: folder name first, then the manual
+/// `sortOrder` within the folder. Snippets without a `sortOrder` (legacy
+/// data) come after ordered ones in the same folder, sorted by name.
+enum SnippetOrdering {
+    /// Gap between neighbouring positions; moves insert between existing
+    /// values, so only the moved snippet needs a new position.
+    static let step = 1024.0
+
+    static func areInOrder(_ a: Snippet, _ b: Snippet) -> Bool {
+        if a.folder != b.folder {
+            return a.folder.localizedStandardCompare(b.folder) == .orderedAscending
+        }
+        switch (a.sortOrder, b.sortOrder) {
+        case let (x?, y?) where x != y:
+            return x < y
+        case (_?, nil):
+            return true
+        case (nil, _?):
+            return false
+        default:
+            break
+        }
+        let byName = a.name.localizedStandardCompare(b.name)
+        if byName != .orderedSame { return byName == .orderedAscending }
+        if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+        return a.id.uuidString < b.id.uuidString
+    }
+
+    static func sorted(_ snippets: [Snippet]) -> [Snippet] {
+        snippets.sorted(by: areInOrder)
+    }
+
+    /// Gives every snippet lacking a position one, preserving the current
+    /// display order: unordered snippets are appended after the ordered
+    /// ones in their folder, in name order. Tombstones are left alone.
+    static func materialized(_ snippets: [Snippet]) -> [Snippet] {
+        var result = snippets
+        let folders = Set(result.filter { !$0.isDeleted && $0.sortOrder == nil }.map { $0.folder })
+        for folder in folders {
+            let inFolder = result.indices.filter { result[$0].folder == folder && !result[$0].isDeleted }
+            var next = (inFolder.compactMap { result[$0].sortOrder }.max() ?? -step) + step
+            for i in inFolder.filter({ result[$0].sortOrder == nil })
+                .sorted(by: { areInOrder(result[$0], result[$1]) }) {
+                result[i].sortOrder = next
+                next += step
+            }
+        }
+        return result
+    }
+
+    /// Position for a snippet appended at the end of a folder list that is
+    /// already in display order.
+    static func nextOrder(after list: [Snippet]) -> Double {
+        (list.compactMap { $0.sortOrder }.max() ?? -step) + step
+    }
+
+    /// The folder list after a drag (SwiftUI `onMove` semantics: `destination`
+    /// is the index in the original list before which the moved items land).
+    static func moved(_ list: [Snippet], from offsets: IndexSet, to destination: Int) -> [Snippet] {
+        let moving = offsets.sorted().compactMap { list.indices.contains($0) ? list[$0] : nil }
+        guard !moving.isEmpty else { return list }
+        let movingIDs = Set(moving.map { $0.id })
+        var remaining = list.filter { !movingIDs.contains($0.id) }
+        let insertion = destination - offsets.filter { $0 < destination }.count
+        remaining.insert(contentsOf: moving, at: min(max(insertion, 0), remaining.count))
+        return remaining
+    }
+
+    /// Positions for `count` items inserted between two neighbours
+    /// (nil = the edge of the list). Returns nil when the gap between the
+    /// neighbours is too small to subdivide; the caller renumbers instead.
+    static func orders(count: Int, after prev: Double?, before next: Double?) -> [Double]? {
+        guard count > 0 else { return [] }
+        switch (prev, next) {
+        case (nil, nil):
+            return (0..<count).map { Double($0) * step }
+        case let (p?, nil):
+            return (1...count).map { p + Double($0) * step }
+        case let (nil, n?):
+            return (0..<count).map { n - Double(count - $0) * step }
+        case let (p?, n?):
+            let gap = n - p
+            guard gap > 1e-9 else { return nil }
+            let result = (1...count).map { p + gap * Double($0) / Double(count + 1) }
+            // A gap barely above the threshold can round back onto a
+            // neighbour; only accept positions strictly inside it.
+            guard result.allSatisfy({ $0 > p && $0 < n }),
+                  zip(result, result.dropFirst()).allSatisfy({ $0 < $1 }) else { return nil }
+            return result
+        }
+    }
+
+    /// New positions after a move, as snippet id → position. Normally only
+    /// the moved snippets change. When the neighbours they land between are
+    /// tied (e.g. two Macs appended at the same position before syncing),
+    /// the window widens to include those neighbours — never the whole
+    /// folder unless the whole folder is tied. `final` is the folder list
+    /// in its new order, with every snippet already positioned.
+    static func positionAssignments(final: [Snippet], movingIDs: Set<UUID>) -> [UUID: Double] {
+        guard final.allSatisfy({ $0.sortOrder != nil }) else {
+            return Dictionary(uniqueKeysWithValues:
+                renumbered(final).map { ($0.id, $0.sortOrder ?? 0) })
+        }
+        guard let insertion = final.firstIndex(where: { movingIDs.contains($0.id) }) else { return [:] }
+        var start = insertion
+        var end = insertion + movingIDs.count
+        while true {
+            let prev = start > 0 ? final[start - 1].sortOrder : nil
+            let next = end < final.count ? final[end].sortOrder : nil
+            if let orders = orders(count: end - start, after: prev, before: next) {
+                return Dictionary(uniqueKeysWithValues:
+                    zip(final[start..<end], orders).map { ($0.id, $1) })
+            }
+            if start == 0 && end == final.count {
+                // Whole folder tied: renumber it outright.
+                return Dictionary(uniqueKeysWithValues:
+                    renumbered(final).map { ($0.id, $0.sortOrder ?? 0) })
+            }
+            if start > 0 { start -= 1 }
+            if end < final.count { end += 1 }
+        }
+    }
+
+    /// Evenly spaced positions for a whole folder list, in list order.
+    static func renumbered(_ list: [Snippet]) -> [Snippet] {
+        list.enumerated().map { i, s in
+            var s = s
+            s.sortOrder = Double(i) * step
+            return s
+        }
+    }
 }
 
 /// Portable snippet representation (import/export + iCloud file). Images are
@@ -160,6 +299,9 @@ struct SnippetTransfer: Codable, Equatable, SyncRecord {
     var createdAt: Date
     var updatedAt: Date
     var isDeleted: Bool
+    /// Manual position within the folder; nil in archives written before
+    /// manual ordering existed.
+    var sortOrder: Double?
 }
 
 struct SnippetArchive: Codable {
