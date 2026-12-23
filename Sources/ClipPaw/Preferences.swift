@@ -117,6 +117,20 @@ final class Prefs: ObservableObject {
     @Published var userFolders: [String] { didSet { d.set(userFolders, forKey: "userFolders") } }
     /// Snippet folders created explicitly (they may not contain snippets yet).
     @Published var snippetFolderNames: [String] { didSet { d.set(snippetFolderNames, forKey: "snippetFolderNames") } }
+    /// Manual order of the snippet folders ("" = No Folder included).
+    /// Empty = never reordered; display falls back to name order.
+    @Published var snippetFolderOrder: [String] { didSet { d.set(snippetFolderOrder, forKey: "snippetFolderOrder") } }
+    /// When the folder order last changed; nil = never reordered. Stored
+    /// truncated to whole seconds to match the archive date precision.
+    @Published var snippetFolderOrderUpdatedAt: Date? {
+        didSet {
+            if let snippetFolderOrderUpdatedAt {
+                d.set(snippetFolderOrderUpdatedAt, forKey: "snippetFolderOrderUpdatedAt")
+            } else {
+                d.removeObject(forKey: "snippetFolderOrderUpdatedAt")
+            }
+        }
+    }
     /// Show the preview panel next to the history panel.
     @Published var showPreview: Bool { didSet { d.set(showPreview, forKey: "showPreview") } }
     @Published var oneHandedPaste: Bool { didSet { d.set(oneHandedPaste, forKey: "oneHandedPaste") } }
@@ -173,6 +187,8 @@ final class Prefs: ObservableObject {
         recordingPaused = d.bool(forKey: "recordingPaused")
         userFolders = d.stringArray(forKey: "userFolders") ?? []
         snippetFolderNames = d.stringArray(forKey: "snippetFolderNames") ?? []
+        snippetFolderOrder = d.stringArray(forKey: "snippetFolderOrder") ?? []
+        snippetFolderOrderUpdatedAt = d.object(forKey: "snippetFolderOrderUpdatedAt") as? Date
         showPreview = d.bool(forKey: "showPreview")
         oneHandedPaste = d.bool(forKey: "oneHandedPaste")
         ocrSound = d.bool(forKey: "ocrSound")

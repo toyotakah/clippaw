@@ -279,6 +279,104 @@ final class SnippetOrderingTests: XCTestCase {
     }
 }
 
+final class FolderOrderingTests: XCTestCase {
+    func testEmptyOrderKeepsLegacyDisplayOrder() {
+        XCTAssertEqual(FolderOrdering.ordered(["B", "", "A"], order: []), ["", "A", "B"])
+        XCTAssertEqual(FolderOrdering.ordered(["B", "A"], order: []), ["A", "B"])
+    }
+
+    func testManualOrderWinsAndUnknownFoldersGoLastInNameOrder() {
+        XCTAssertEqual(
+            FolderOrdering.ordered(["A", "B", "C", "D"], order: ["C", "A"]),
+            ["C", "A", "B", "D"])
+        // No Folder can be placed explicitly.
+        XCTAssertEqual(
+            FolderOrdering.ordered(["", "A", "B"], order: ["B", "", "A"]),
+            ["B", "", "A"])
+        // An unlisted No Folder keeps its traditional first place.
+        XCTAssertEqual(
+            FolderOrdering.ordered(["", "A", "B"], order: ["B", "A"]),
+            ["", "B", "A"])
+        // Duplicates in either list are dropped.
+        XCTAssertEqual(
+            FolderOrdering.ordered(["A", "A", "B"], order: ["B", "B", "A"]),
+            ["B", "A"])
+    }
+
+    func testSnippetSortFollowsFolderOrder() {
+        func snip(_ name: String, folder: String) -> Snippet {
+            Snippet(name: name, folder: folder, text: name, sortOrder: 0)
+        }
+        let input = [snip("a", folder: "A"), snip("b", folder: "B"), snip("z", folder: "")]
+        XCTAssertEqual(SnippetOrdering.sorted(input).map { $0.name }, ["z", "a", "b"])
+        XCTAssertEqual(
+            SnippetOrdering.sorted(input, folderOrder: ["B", "", "A"]).map { $0.name },
+            ["b", "z", "a"])
+    }
+
+    func testMovedFollowsOnMoveSemantics() {
+        XCTAssertEqual(FolderOrdering.moved(["", "A", "B"], from: IndexSet(integer: 0), to: 3),
+                       ["A", "B", ""])
+        XCTAssertEqual(FolderOrdering.moved(["", "A", "B"], from: IndexSet(integer: 2), to: 0),
+                       ["B", "", "A"])
+        XCTAssertEqual(FolderOrdering.moved(["", "A", "B"], from: IndexSet(integer: 1), to: 1),
+                       ["", "A", "B"])
+    }
+
+    func testMergeRules() {
+        let old = Date(timeIntervalSince1970: 1000)
+        let new = Date(timeIntervalSince1970: 2000)
+        // Newer remote wins.
+        var result = FolderOrdering.merged(localOrder: ["A"], localUpdatedAt: old,
+                                           remoteOrder: ["B", "A"], remoteUpdatedAt: new)
+        XCTAssertEqual(result.order, ["B", "A"])
+        XCTAssertEqual(result.updatedAt, new)
+        XCTAssertTrue(result.adoptedRemote)
+        // Older remote and ties keep local.
+        result = FolderOrdering.merged(localOrder: ["A"], localUpdatedAt: new,
+                                       remoteOrder: ["B"], remoteUpdatedAt: old)
+        XCTAssertEqual(result.order, ["A"])
+        XCTAssertFalse(result.adoptedRemote)
+        result = FolderOrdering.merged(localOrder: ["A"], localUpdatedAt: new,
+                                       remoteOrder: ["B"], remoteUpdatedAt: new)
+        XCTAssertEqual(result.order, ["A"])
+        XCTAssertFalse(result.adoptedRemote)
+        // An archive without an order (old version) never erases local.
+        result = FolderOrdering.merged(localOrder: ["A"], localUpdatedAt: new,
+                                       remoteOrder: nil, remoteUpdatedAt: nil)
+        XCTAssertEqual(result.order, ["A"])
+        XCTAssertEqual(result.updatedAt, new)
+        // A display order written without a timestamp never wins either.
+        result = FolderOrdering.merged(localOrder: ["A"], localUpdatedAt: new,
+                                       remoteOrder: ["", "A", "B"], remoteUpdatedAt: nil)
+        XCTAssertEqual(result.order, ["A"])
+        XCTAssertFalse(result.adoptedRemote)
+        // First custom order arriving on a never-reordered device is adopted.
+        result = FolderOrdering.merged(localOrder: [], localUpdatedAt: nil,
+                                       remoteOrder: ["B", "", "A"], remoteUpdatedAt: old)
+        XCTAssertEqual(result.order, ["B", "", "A"])
+        XCTAssertTrue(result.adoptedRemote)
+    }
+
+    func testArchiveDecodesWithoutFolderOrderAndRoundTrips() throws {
+        // Shape written before folder ordering existed.
+        let legacy = """
+        {"version":1,"exportedAt":"2026-12-22T08:09:45Z","snippets":[]}
+        """
+        let decoded = try SnippetArchive.decoder().decode(SnippetArchive.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.folderOrder)
+        XCTAssertNil(decoded.folderOrderUpdatedAt)
+
+        let when = Date(timeIntervalSince1970: 1_767_000_000)
+        let archive = SnippetArchive(version: 1, exportedAt: when, snippets: [],
+                                     folderOrder: ["B", "", "A"], folderOrderUpdatedAt: when)
+        let data = try SnippetArchive.encoder().encode(archive)
+        let back = try SnippetArchive.decoder().decode(SnippetArchive.self, from: data)
+        XCTAssertEqual(back.folderOrder, ["B", "", "A"])
+        XCTAssertEqual(back.folderOrderUpdatedAt, when)
+    }
+}
+
 final class LinkTitleTests: XCTestCase {
     func testParseTitle() {
         XCTAssertEqual(LinkTitleFetcher.parseTitle("<html><head><TITLE lang=en>\n  Hello &amp; World  \n</TITLE></head>"), "Hello & World")

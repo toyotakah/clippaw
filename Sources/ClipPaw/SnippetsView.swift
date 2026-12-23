@@ -48,7 +48,7 @@ import UniformTypeIdentifiers
             VStack(spacing: 0) {
                 List(selection: $selection) {
                     ForEach(groups) { g in
-                        Section(g.folder.isEmpty ? L10n.t("section.noFolder") : g.folder) {
+                        Section {
                             ForEach(Array(g.snippets.enumerated()), id: \.element.id) { index, s in
                                 HStack {
                                     Image(systemName: s.imageFile != nil ? "photo" : (Placeholders.hasPlaceholders(s.text) ? "curlybraces" : "text.alignleft"))
@@ -68,6 +68,27 @@ import UniformTypeIdentifiers
                                 }
                             }
                             .onMove { state.moveSnippets(inFolder: g.folder, from: $0, to: $1) }
+                        } header: {
+                            // Positions count among the visible sections
+                            // only; hidden folders (empty, or No Folder
+                            // with no unfiled snippets) are skipped.
+                            let visible = groups.map { $0.folder }
+                            let index = visible.firstIndex(of: g.folder) ?? 0
+                            HStack {
+                                Text(g.folder.isEmpty ? L10n.t("section.noFolder") : g.folder)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                            .contextMenu {
+                                Button(L10n.t("snip.moveUp")) {
+                                    state.moveSnippetFolder(g.folder, by: -1, among: visible)
+                                }
+                                .disabled(index == 0)
+                                Button(L10n.t("snip.moveDown")) {
+                                    state.moveSnippetFolder(g.folder, by: 1, among: visible)
+                                }
+                                .disabled(index == visible.count - 1)
+                            }
                         }
                     }
                 }

@@ -555,20 +555,28 @@ enum RetentionLabels {
     private var folderList: some View {
         List(selection: $selection) {
             Section(L10n.t("snipPage.snippetFolders")) {
-                folderRow(name: L10n.t("section.noFolder"), symbol: "tray", color: .gray,
-                          count: state.snippetCount(inFolder: ""))
-                    .tag(Entry.snippets(""))
-                ForEach(state.snippetFolders, id: \.self) { f in
-                    folderRow(name: f, symbol: "folder.fill", color: FolderColor.color(for: f),
-                              count: state.snippetCount(inFolder: f))
+                let folders = state.folderDisplayOrder
+                ForEach(Array(folders.enumerated()), id: \.element) { index, f in
+                    folderRow(name: f.isEmpty ? L10n.t("section.noFolder") : f,
+                              symbol: f.isEmpty ? "tray" : "folder.fill",
+                              color: f.isEmpty ? .gray : FolderColor.color(for: f),
+                              count: state.snippetCount(inFolder: f), movable: true)
                         .tag(Entry.snippets(f))
                         .contextMenu {
-                            Button(L10n.t("snipPage.deleteFolder"), role: .destructive) {
-                                state.deleteSnippetFolder(f)
-                                selection = .snippets("")
+                            Button(L10n.t("snip.moveUp")) { state.moveSnippetFolder(f, by: -1) }
+                                .disabled(index == 0)
+                            Button(L10n.t("snip.moveDown")) { state.moveSnippetFolder(f, by: 1) }
+                                .disabled(index == folders.count - 1)
+                            if !f.isEmpty {
+                                Divider()
+                                Button(L10n.t("snipPage.deleteFolder"), role: .destructive) {
+                                    state.deleteSnippetFolder(f)
+                                    selection = .snippets("")
+                                }
                             }
                         }
                 }
+                .onMove { state.moveSnippetFolders(from: $0, to: $1) }
             }
             Section(L10n.t("snipPage.finderFolders")) {
                 ForEach(prefs.userFolders, id: \.self) { path in
@@ -597,13 +605,19 @@ enum RetentionLabels {
         .listStyle(.sidebar)
     }
 
-    private func folderRow(name: String, symbol: String, color: Color, count: Int?) -> some View {
+    private func folderRow(name: String, symbol: String, color: Color, count: Int?,
+                           movable: Bool = false) -> some View {
         HStack(spacing: 6) {
             Image(systemName: symbol).foregroundStyle(color)
             Text(name).lineLimit(1)
             Spacer()
             if let count {
                 Text("\(count)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+            if movable {
+                Image(systemName: "line.3.horizontal")
+                    .foregroundStyle(.tertiary)
+                    .help(L10n.t("snipPage.reorderHelp"))
             }
         }
     }

@@ -155,17 +155,18 @@ struct Snippet: Codable, Identifiable, Equatable, SyncRecord {
     var searchableText: String { [name, folder, text].joined(separator: "\n") }
 }
 
-/// Display ordering for snippets: folder name first, then the manual
-/// `sortOrder` within the folder. Snippets without a `sortOrder` (legacy
-/// data) come after ordered ones in the same folder, sorted by name.
+/// Display ordering for snippets: folder first (manual folder order when
+/// set, else folder name), then the manual `sortOrder` within the folder.
+/// Snippets without a `sortOrder` (legacy data) come after ordered ones in
+/// the same folder, sorted by name.
 enum SnippetOrdering {
     /// Gap between neighbouring positions; moves insert between existing
     /// values, so only the moved snippet needs a new position.
     static let step = 1024.0
 
-    static func areInOrder(_ a: Snippet, _ b: Snippet) -> Bool {
+    static func areInOrder(_ a: Snippet, _ b: Snippet, folderOrder: [String] = []) -> Bool {
         if a.folder != b.folder {
-            return a.folder.localizedStandardCompare(b.folder) == .orderedAscending
+            return FolderOrdering.areInOrder(a.folder, b.folder, order: folderOrder)
         }
         switch (a.sortOrder, b.sortOrder) {
         case let (x?, y?) where x != y:
@@ -183,8 +184,8 @@ enum SnippetOrdering {
         return a.id.uuidString < b.id.uuidString
     }
 
-    static func sorted(_ snippets: [Snippet]) -> [Snippet] {
-        snippets.sorted(by: areInOrder)
+    static func sorted(_ snippets: [Snippet], folderOrder: [String] = []) -> [Snippet] {
+        snippets.sorted { areInOrder($0, $1, folderOrder: folderOrder) }
     }
 
     /// Gives every snippet lacking a position one, preserving the current
@@ -288,6 +289,74 @@ enum SnippetOrdering {
     }
 }
 
+/// Manual ordering of the snippet folders themselves. The order is a list
+/// of folder names ("" = No Folder may be included); folders not in the
+/// list come after the listed ones in name order, except that an unlisted
+/// "" keeps its traditional first place. An empty order means "not set"
+/// and reproduces the legacy display order exactly (No Folder first, then
+/// name order).
+enum FolderOrdering {
+    /// Drops duplicate names, keeping the first occurrence.
+    static func normalized(_ order: [String]) -> [String] {
+        var seen = Set<String>()
+        return order.filter { seen.insert($0).inserted }
+    }
+
+    static func areInOrder(_ a: String, _ b: String, order: [String]) -> Bool {
+        if !order.isEmpty {
+            let rankA = order.firstIndex(of: a)
+            let rankB = order.firstIndex(of: b)
+            switch (rankA, rankB) {
+            case let (x?, y?):
+                return x < y
+            case (_?, nil):
+                // An unlisted No Folder still comes first.
+                return b != ""
+            case (nil, _?):
+                return a == ""
+            case (nil, nil):
+                break
+            }
+        }
+        return a.localizedStandardCompare(b) == .orderedAscending
+    }
+
+    /// `folders` (duplicates dropped) in display order for the given
+    /// manual order.
+    static func ordered(_ folders: [String], order: [String]) -> [String] {
+        normalized(folders).sorted { areInOrder($0, $1, order: order) }
+    }
+
+    /// The folder list after a drag (SwiftUI `onMove` semantics, as in
+    /// `SnippetOrdering.moved`).
+    static func moved(_ list: [String], from offsets: IndexSet, to destination: Int) -> [String] {
+        let moving = offsets.sorted().compactMap { list.indices.contains($0) ? list[$0] : nil }
+        guard !moving.isEmpty else { return list }
+        var remaining = list
+        for i in offsets.sorted(by: >) where remaining.indices.contains(i) {
+            remaining.remove(at: i)
+        }
+        let insertion = destination - offsets.filter { $0 < destination }.count
+        remaining.insert(contentsOf: moving, at: min(max(insertion, 0), remaining.count))
+        return remaining
+    }
+
+    /// Sync merge for the folder order: the side with the newer
+    /// `updatedAt` wins, ties keep local. A remote order without a
+    /// timestamp (written by a device that never reordered, or an old
+    /// archive with no order at all) never replaces the local one, so an
+    /// old version syncing the same file cannot erase a custom order.
+    static func merged(localOrder: [String], localUpdatedAt: Date?,
+                       remoteOrder: [String]?, remoteUpdatedAt: Date?)
+        -> (order: [String], updatedAt: Date?, adoptedRemote: Bool) {
+        guard let remoteOrder, let remoteUpdatedAt,
+              remoteUpdatedAt > (localUpdatedAt ?? .distantPast) else {
+            return (localOrder, localUpdatedAt, false)
+        }
+        return (normalized(remoteOrder), remoteUpdatedAt, true)
+    }
+}
+
 /// Portable snippet representation (import/export + iCloud file). Images are
 /// embedded as PNG data (base64 in JSON).
 struct SnippetTransfer: Codable, Equatable, SyncRecord {
@@ -308,6 +377,12 @@ struct SnippetArchive: Codable {
     var version: Int
     var exportedAt: Date
     var snippets: [SnippetTransfer]
+    /// Manual folder order ("" = No Folder included); nil in archives
+    /// written before folder ordering existed. A device that never
+    /// reordered writes its current display order with a nil
+    /// `folderOrderUpdatedAt`, which never wins a merge.
+    var folderOrder: [String]? = nil
+    var folderOrderUpdatedAt: Date? = nil
 
     static func encoder() -> JSONEncoder {
         let e = JSONEncoder()

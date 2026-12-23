@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 ROOT="$(pwd)"
 APP_NAME="ClipPaw"
 BUNDLE_ID="app.clippaw.mac"
-VERSION="1.2.0"
+VERSION="1.3.0"
 BUILD_NUMBER="$(date +%Y%m%d%H%M)"
 INSTALL=0
 

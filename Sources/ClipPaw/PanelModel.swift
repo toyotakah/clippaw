@@ -120,6 +120,10 @@ enum PanelRow: Identifiable {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.recompute(resetSelection: false) }
             .store(in: &cancellables)
+        prefs.$snippetFolderOrder
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.recompute(resetSelection: false) }
+            .store(in: &cancellables)
         prefs.$userFolders
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.recompute(resetSelection: false) }
@@ -138,14 +142,19 @@ enum PanelRow: Identifiable {
     // MARK: Chips
 
     private func computeExtraSources() -> [PanelSource] {
-        var list: [PanelSource] = state.snippetFolders.map { PanelSource.snippets($0) }
         let snippets = state.visibleSnippets
         // Unfiled snippets get their own chip; with no snippets at all it is the entry point.
-        if snippets.isEmpty || snippets.contains(where: { $0.folder.isEmpty }) {
-            list.append(.snippets(""))
+        let includeNoFolder = snippets.isEmpty || snippets.contains(where: { $0.folder.isEmpty })
+        var folders = state.snippetFolders
+        if prefs.snippetFolderOrderUpdatedAt != nil {
+            // A manual folder order also positions the No Folder chip.
+            if includeNoFolder { folders.append("") }
+            folders = FolderOrdering.ordered(folders, order: prefs.snippetFolderOrder)
+        } else if includeNoFolder {
+            // Legacy layout: name-ordered folders, No Folder last.
+            folders.append("")
         }
-        list.append(.files)
-        return list
+        return folders.map { PanelSource.snippets($0) } + [.files]
     }
 
     /// All chip targets in Tab order.

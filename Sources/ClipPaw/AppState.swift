@@ -31,20 +31,31 @@ struct SourceInfo {
 
     private init() {}
 
-    /// In display order: folder name, then manual position within the folder.
+    /// In display order: folder (manual folder order when set, else folder
+    /// name), then manual position within the folder.
     var visibleSnippets: [Snippet] {
-        SnippetOrdering.sorted(snippets.filter { !$0.isDeleted })
+        SnippetOrdering.sorted(snippets.filter { !$0.isDeleted },
+                               folderOrder: prefs.snippetFolderOrder)
     }
 
     func visibleSnippets(inFolder folder: String) -> [Snippet] {
         visibleSnippets.filter { $0.folder == folder }
     }
 
-    /// Named folders: those used by snippets plus explicitly created (possibly empty) ones.
+    /// Named folders in display order: those used by snippets, explicitly
+    /// created (possibly empty) ones, and names in the manual folder order
+    /// (so an empty folder created on another device shows up here too).
     var snippetFolders: [String] {
         var set = Set(visibleSnippets.map { $0.folder }.filter { !$0.isEmpty })
         set.formUnion(prefs.snippetFolderNames.filter { !$0.isEmpty })
-        return set.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        set.formUnion(prefs.snippetFolderOrder.filter { !$0.isEmpty })
+        return FolderOrdering.ordered(Array(set), order: prefs.snippetFolderOrder)
+    }
+
+    /// All folders including "" (No Folder) in display order. With no
+    /// manual order set this is No Folder first, then name order.
+    var folderDisplayOrder: [String] {
+        FolderOrdering.ordered([""] + snippetFolders, order: prefs.snippetFolderOrder)
     }
 
     func snippetCount(inFolder folder: String) -> Int {
@@ -129,13 +140,17 @@ struct SourceInfo {
             guard let self, self.snippetSaveToken == t else { return }
             self.persistence.save(self.snippets, to: AppPaths.snippetsFile)
         }
-        if prefs.iCloudSync {
-            syncToken += 1
-            let s = syncToken
-            mainAfter(1.5) { [weak self] in
-                guard let self, self.syncToken == s else { return }
-                self.syncICloud(userInitiated: false)
-            }
+        scheduleICloudSync()
+    }
+
+    /// Debounced iCloud sync after a local change (snippet or folder order).
+    private func scheduleICloudSync() {
+        guard prefs.iCloudSync else { return }
+        syncToken += 1
+        let s = syncToken
+        mainAfter(1.5) { [weak self] in
+            guard let self, self.syncToken == s else { return }
+            self.syncICloud(userInitiated: false)
         }
     }
 
@@ -432,6 +447,7 @@ struct SourceInfo {
 
     func saveSnippet(_ snippet: Snippet) {
         materializeSnippetOrder()
+        let knownFolders = Set(snippetFolders)
         var s = snippet
         s.updatedAt = Date()
         if let idx = snippets.firstIndex(where: { $0.id == s.id }) {
@@ -447,6 +463,9 @@ struct SourceInfo {
                 s.sortOrder = SnippetOrdering.nextOrder(after: visibleSnippets(inFolder: s.folder))
             }
             snippets.append(s)
+        }
+        if !s.folder.isEmpty, !knownFolders.contains(s.folder) {
+            appendFolderToOrderIfNeeded(s.folder)
         }
         scheduleSnippetSave()
     }
@@ -475,6 +494,69 @@ struct SourceInfo {
                      to: delta > 0 ? target + 1 : target)
     }
 
+    // MARK: Folder ordering
+
+    /// Whole-second timestamp: the archive format has second precision, and
+    /// keeping the local value at the same precision prevents the sync
+    /// write-back check from seeing a permanent difference.
+    private static func folderOrderTimestamp() -> Date {
+        Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+    }
+
+    /// Reorders the folders themselves (drag in a list; `destination`
+    /// follows SwiftUI `onMove` semantics). The full current display order
+    /// (including No Folder) is materialized and synced like a snippet edit.
+    func moveSnippetFolders(from offsets: IndexSet, to destination: Int) {
+        let list = folderDisplayOrder
+        let final = FolderOrdering.moved(list, from: offsets, to: destination)
+        guard final != list else { return }
+        setFolderOrder(final)
+    }
+
+    private func setFolderOrder(_ order: [String]) {
+        prefs.snippetFolderOrder = order
+        prefs.snippetFolderOrderUpdatedAt = AppState.folderOrderTimestamp()
+        objectWillChange.send()
+        scheduleICloudSync()
+    }
+
+    /// Moves one folder up (`delta` -1) or down (`delta` 1) in display order.
+    func moveSnippetFolder(_ name: String, by delta: Int) {
+        let list = folderDisplayOrder
+        guard let idx = list.firstIndex(of: name) else { return }
+        let target = idx + delta
+        guard list.indices.contains(target) else { return }
+        moveSnippetFolders(from: IndexSet(integer: idx), to: delta > 0 ? target + 1 : target)
+    }
+
+    /// Moves one folder past its neighbour among `visible` (the folders
+    /// actually shown, e.g. snippet manager sections). Hidden folders
+    /// (No Folder with no unfiled snippets, empty folders) keep their
+    /// places instead of silently absorbing the move.
+    func moveSnippetFolder(_ name: String, by delta: Int, among visible: [String]) {
+        guard let idx = visible.firstIndex(of: name) else { return }
+        let target = idx + delta
+        guard visible.indices.contains(target) else { return }
+        var list = folderDisplayOrder
+        guard let i = list.firstIndex(of: name),
+              let j = list.firstIndex(of: visible[target]) else { return }
+        list.swapAt(i, j)
+        setFolderOrder(list)
+    }
+
+    /// Appends a newly appeared folder at the end of the manual order.
+    /// No-op while no manual order is set, so name order stays in charge
+    /// until the user actually reorders. Returns whether the order changed.
+    @discardableResult
+    private func appendFolderToOrderIfNeeded(_ name: String) -> Bool {
+        guard prefs.snippetFolderOrderUpdatedAt != nil,
+              !name.isEmpty,
+              !prefs.snippetFolderOrder.contains(name) else { return false }
+        prefs.snippetFolderOrder.append(name)
+        prefs.snippetFolderOrderUpdatedAt = AppState.folderOrderTimestamp()
+        return true
+    }
+
     private func applySnippetOrders(_ orderByID: [UUID: Double]) {
         for i in snippets.indices {
             guard let order = orderByID[snippets[i].id], snippets[i].sortOrder != order else { continue }
@@ -501,6 +583,7 @@ struct SourceInfo {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !snippetFolders.contains(name) else { return false }
         prefs.snippetFolderNames.append(name)
+        if appendFolderToOrderIfNeeded(name) { scheduleICloudSync() }
         objectWillChange.send()
         return true
     }
@@ -510,18 +593,23 @@ struct SourceInfo {
     func deleteSnippetFolder(_ name: String) {
         guard !name.isEmpty else { return }
         materializeSnippetOrder()
+        if prefs.snippetFolderOrderUpdatedAt != nil {
+            // Materialize the display order without the deleted folder so
+            // the deletion also propagates to devices whose order lists it.
+            prefs.snippetFolderOrder = folderDisplayOrder.filter { $0 != name }
+            prefs.snippetFolderOrderUpdatedAt = AppState.folderOrderTimestamp()
+        }
         prefs.snippetFolderNames.removeAll { $0 == name }
         var next = SnippetOrdering.nextOrder(after: visibleSnippets(inFolder: ""))
-        var changed = false
         for snippet in visibleSnippets(inFolder: name) {
             guard let i = snippets.firstIndex(where: { $0.id == snippet.id }) else { continue }
             snippets[i].folder = ""
             snippets[i].sortOrder = next
             next += SnippetOrdering.step
             snippets[i].updatedAt = Date()
-            changed = true
         }
-        if changed { scheduleSnippetSave() } else { objectWillChange.send() }
+        objectWillChange.send()
+        scheduleSnippetSave()
     }
 
     /// Adds imported folders + snippets (e.g. from Clipy). A snippet with the same
@@ -540,6 +628,7 @@ struct SourceInfo {
             if !folder.isEmpty, !knownFolders.contains(folder) {
                 knownFolders.insert(folder)
                 prefs.snippetFolderNames.append(folder)
+                appendFolderToOrderIfNeeded(folder)
                 created += 1
             }
             for s in f.snippets {
@@ -561,6 +650,7 @@ struct SourceInfo {
             scheduleSnippetSave()
         } else if created > 0 {
             objectWillChange.send()
+            scheduleICloudSync()
         }
         return (created, added, skipped)
     }
@@ -622,9 +712,15 @@ struct SourceInfo {
     }
 
     func exportArchive(includeDeleted: Bool = false) -> SnippetArchive {
-        let list = SnippetOrdering.sorted(snippets.filter { includeDeleted || !$0.isDeleted })
+        let list = SnippetOrdering.sorted(snippets.filter { includeDeleted || !$0.isDeleted },
+                                          folderOrder: prefs.snippetFolderOrder)
             .map { transfer($0) }
-        return SnippetArchive(version: 1, exportedAt: Date(), snippets: list)
+        // The materialized display order travels with the archive; the
+        // timestamp stays nil until the user actually reorders, so this
+        // never overwrites another device's custom order.
+        return SnippetArchive(version: 1, exportedAt: Date(), snippets: list,
+                              folderOrder: folderDisplayOrder,
+                              folderOrderUpdatedAt: prefs.snippetFolderOrderUpdatedAt)
     }
 
     func exportSnippets(to url: URL) throws {
@@ -632,11 +728,28 @@ struct SourceInfo {
         try data.write(to: url, options: .atomic)
     }
 
+    /// Applies the folder-order merge rule against an incoming archive.
+    /// Returns whether the remote order was adopted.
+    @discardableResult
+    private func mergeFolderOrder(from archive: SnippetArchive) -> Bool {
+        let result = FolderOrdering.merged(
+            localOrder: prefs.snippetFolderOrder,
+            localUpdatedAt: prefs.snippetFolderOrderUpdatedAt,
+            remoteOrder: archive.folderOrder,
+            remoteUpdatedAt: archive.folderOrderUpdatedAt)
+        guard result.adoptedRemote else { return false }
+        prefs.snippetFolderOrder = result.order
+        prefs.snippetFolderOrderUpdatedAt = result.updatedAt
+        objectWillChange.send()
+        return true
+    }
+
     func importSnippets(from url: URL) throws -> Int {
         let data = try Data(contentsOf: url)
         let archive = try SnippetArchive.decoder().decode(SnippetArchive.self, from: data)
         let merged = SyncMerge.merge(local: snippets.map { transfer($0) }, remote: archive.snippets)
         snippets = merged.map { snippet(from: $0) }
+        mergeFolderOrder(from: archive)
         materializeSnippetOrder()
         scheduleSnippetSave()
         return archive.snippets.count
@@ -670,27 +783,44 @@ struct SourceInfo {
             return
         }
 
-        var remote: [SnippetTransfer] = []
+        var remoteArchive: SnippetArchive?
         if fm.fileExists(atPath: file.path) {
             do {
                 let data = try Data(contentsOf: file)
-                remote = try SnippetArchive.decoder().decode(SnippetArchive.self, from: data).snippets
+                remoteArchive = try SnippetArchive.decoder().decode(SnippetArchive.self, from: data)
             } catch {
                 NSLog("ClipPaw: iCloud snippets unreadable: \(error)")
                 if userInitiated { HUD.show(L10n.t("hud.iCloudError"), symbol: "exclamationmark.icloud") }
                 return // never clobber a file we can't read
             }
         }
+        let remote = remoteArchive?.snippets ?? []
         let local = snippets.map { transfer($0) }
         let merged = SyncMerge.merge(local: local, remote: remote)
+        let adoptedOrder = remoteArchive.map { mergeFolderOrder(from: $0) } ?? false
         if merged != local {
             snippets = merged.map { snippet(from: $0) }
             materializeSnippetOrder()
             persistence.save(snippets, to: AppPaths.snippetsFile)
+        } else if adoptedOrder {
+            objectWillChange.send()
         }
-        if merged != remote {
+        // Write back when the snippets differ, or when a local custom
+        // folder order is newer than the file's (an old version's archive
+        // without an order counts as older). Equal timestamps keep each
+        // side's own order without rewriting, so two devices that
+        // reordered in the same second cannot bounce the file forever.
+        let localOrderUpdatedAt = prefs.snippetFolderOrderUpdatedAt
+        let remoteOrderUpdatedAt = remoteArchive?.folderOrderUpdatedAt
+        let orderNeedsWrite = localOrderUpdatedAt != nil
+            && (remoteOrderUpdatedAt == nil || remoteOrderUpdatedAt! < localOrderUpdatedAt!)
+            && (remoteArchive?.folderOrder != folderDisplayOrder
+                || remoteOrderUpdatedAt != localOrderUpdatedAt)
+        if merged != remote || orderNeedsWrite {
             do {
-                let archive = SnippetArchive(version: 1, exportedAt: Date(), snippets: merged)
+                let archive = SnippetArchive(version: 1, exportedAt: Date(), snippets: merged,
+                                             folderOrder: folderDisplayOrder,
+                                             folderOrderUpdatedAt: localOrderUpdatedAt)
                 try SnippetArchive.encoder().encode(archive).write(to: file, options: .atomic)
             } catch {
                 NSLog("ClipPaw: iCloud write failed: \(error)")
