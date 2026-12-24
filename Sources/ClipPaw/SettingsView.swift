@@ -503,7 +503,7 @@ enum RetentionLabels {
             }
             .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.03)))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.1)))
-            iCloudRow
+            syncRow
         }
         .padding(20)
         .alert(L10n.t("snipPage.newFolder"), isPresented: $askNewFolder) {
@@ -518,11 +518,12 @@ enum RetentionLabels {
         .alert(L10n.t("snipPage.iCloudConfirm"), isPresented: $askICloud) {
             Button(L10n.t("snipPage.iCloudEnable")) {
                 prefs.iCloudSync = true
-                state.syncICloud(userInitiated: true)
+                state.syncSnippets(userInitiated: true)
             }
             Button(L10n.t("common.cancel"), role: .cancel) {}
         } message: {
-            Text(L10n.t("settings.iCloudHelp") + "\n" + (AppState.iCloudSnippetsFile.path as NSString).abbreviatingWithTildeInPath)
+            Text(L10n.t("settings.iCloudHelp") + "\n" + (AppState.iCloudSnippetsFile.path as NSString).abbreviatingWithTildeInPath
+                 + "\n\n" + L10n.t("settings.syncFolderHelp"))
         }
     }
 
@@ -731,26 +732,82 @@ enum RetentionLabels {
         return dated.sorted { $0.1 > $1.1 }.prefix(200).map { $0.0 }
     }
 
-    // MARK: iCloud
+    // MARK: Sync (iCloud Drive or a custom folder)
 
-    private var iCloudRow: some View {
-        HStack(spacing: 10) {
-            Image(systemName: prefs.iCloudSync ? "checkmark.icloud" : "icloud.slash")
-                .font(.system(size: 18))
-                .foregroundStyle(prefs.iCloudSync ? Color.accentColor : Color.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(prefs.iCloudSync ? L10n.t("snipPage.iCloudOn") : L10n.t("snipPage.iCloudOff"))
-                Text(L10n.f("settings.snippetCount", state.visibleSnippets.count))
-                    .font(.caption).foregroundStyle(.secondary)
+    private var usesCustomSyncFolder: Bool {
+        !prefs.syncFolderPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var syncTitle: String {
+        guard prefs.iCloudSync else { return L10n.t("snipPage.iCloudOff") }
+        return L10n.t(usesCustomSyncFolder ? "snipPage.syncOnCustom" : "snipPage.iCloudOn")
+    }
+
+    private var syncDestination: String {
+        let path = state.syncTarget.file.path
+        return (path as NSString).abbreviatingWithTildeInPath
+    }
+
+    private var syncRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: prefs.iCloudSync
+                      ? (usesCustomSyncFolder ? "folder.fill" : "checkmark.icloud")
+                      : "icloud.slash")
+                    .font(.system(size: 18))
+                    .foregroundStyle(prefs.iCloudSync ? Color.accentColor : Color.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(syncTitle)
+                    Text(L10n.f("settings.snippetCount", state.visibleSnippets.count)
+                         + " · " + syncDestination)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer()
+                if prefs.iCloudSync {
+                    Button(L10n.t("snip.syncNow")) { state.syncSnippets(userInitiated: true) }
+                    Button(L10n.t("snipPage.iCloudDisable")) { prefs.iCloudSync = false }
+                } else {
+                    Button(L10n.t("snipPage.iCloudTurnOn")) {
+                        if usesCustomSyncFolder {
+                            prefs.iCloudSync = true
+                            state.syncSnippets(userInitiated: true)
+                        } else {
+                            askICloud = true
+                        }
+                    }
+                }
             }
-            Spacer()
-            if prefs.iCloudSync {
-                Button(L10n.t("snip.syncNow")) { state.syncICloud(userInitiated: true) }
-                Button(L10n.t("snipPage.iCloudDisable")) { prefs.iCloudSync = false }
-            } else {
-                Button(L10n.t("snipPage.iCloudTurnOn")) { askICloud = true }
+            HStack(spacing: 8) {
+                Spacer()
+                Button(L10n.t("snipPage.syncChooseFolder")) { chooseSyncFolder() }
+                if usesCustomSyncFolder {
+                    Button(L10n.t("snipPage.syncUseICloud")) {
+                        prefs.syncFolderPath = ""
+                        if prefs.iCloudSync { state.syncSnippets(userInitiated: true) }
+                    }
+                }
             }
         }
+    }
+
+    /// Pick a synced folder (Google Drive / OneDrive / Dropbox etc.) as
+    /// the sync target instead of iCloud Drive; turns sync on.
+    private func chooseSyncFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = L10n.t("snipPage.syncFolderPrompt")
+        panel.message = L10n.t("snipPage.syncFolderMessage")
+        if usesCustomSyncFolder {
+            panel.directoryURL = URL(fileURLWithPath: prefs.syncFolderPath, isDirectory: true)
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        prefs.syncFolderPath = url.path
+        prefs.iCloudSync = true
+        state.syncSnippets(userInitiated: true)
     }
 
     // MARK: Actions

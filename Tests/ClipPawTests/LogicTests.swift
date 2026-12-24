@@ -423,3 +423,28 @@ final class StatsTests: XCTestCase {
         XCTAssertEqual(MonthKey(year: 2026, month: 1).adding(months: -1, calendar: cal), MonthKey(year: 2025, month: 12))
     }
 }
+
+final class SyncTargetTests: XCTestCase {
+    private let iCloudFile = URL(fileURLWithPath: "/Users/test/Library/Mobile Documents/com~apple~CloudDocs/ClipPaw/snippets.json")
+
+    func testEmptyPathIsICloud() {
+        XCTAssertEqual(SyncTarget.resolve(customFolderPath: "", iCloudFile: iCloudFile),
+                       .iCloud(file: iCloudFile))
+        XCTAssertEqual(SyncTarget.resolve(customFolderPath: "  \n", iCloudFile: iCloudFile),
+                       .iCloud(file: iCloudFile))
+    }
+
+    func testCustomFolder() {
+        let target = SyncTarget.resolve(customFolderPath: "/Users/test/Google Drive/ClipPaw",
+                                        iCloudFile: iCloudFile)
+        XCTAssertFalse(target.isICloud)
+        XCTAssertEqual(target.file.path, "/Users/test/Google Drive/ClipPaw/snippets.json")
+    }
+
+    func testCustomFolderTrailingSlashAndTilde() {
+        let target = SyncTarget.resolve(customFolderPath: "~/OneDrive/ClipPaw/",
+                                        iCloudFile: iCloudFile)
+        XCTAssertTrue(target.file.path.hasSuffix("/OneDrive/ClipPaw/snippets.json"))
+        XCTAssertFalse(target.file.path.hasPrefix("~"))
+    }
+}

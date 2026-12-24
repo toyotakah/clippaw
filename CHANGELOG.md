@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.0 — 2026-12-24
+
+- スニペット同期の同期先として、iCloud Drive 以外に任意のフォルダ
+  （Google Drive / OneDrive / Dropbox などの同期フォルダ）を選べるようにした。
+  設定 ›「スニペットとフォルダ」の「同期フォルダを選択…」で選ぶと、その
+  フォルダ直下の `snippets.json` と双方向に同期する（フォルダの並び順も含む）。
+  「iCloud に戻す」で従来の iCloud Drive 同期に戻れる。既存の同期オン／オフ
+  設定はそのまま引き継がれる
+- 管理対象 Apple Account では iCloud for Windows にサインインできず、Mac↔Windows
+  同期に iCloud が使えないため、その場合は Mac で同期フォルダを選び、Windows 版の
+  管理画面で同じ `snippets.json` を「ファイルを選択…」で指定する
+
 ## 1.3.0 — 2026-12-23
 
 - スニペットのフォルダ自体の並び順も手動変更できるようにした。設定 ›

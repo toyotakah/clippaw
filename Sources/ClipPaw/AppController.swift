@@ -74,12 +74,25 @@ import UniformTypeIdentifiers
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] on in
-                if on { self?.state.syncICloud(userInitiated: false) }
+                if on { self?.state.syncSnippets(userInitiated: false) }
+            }
+            .store(in: &cancellables)
+
+        // Switching the sync folder (or back to iCloud) syncs right away
+        // when sync is on, so the new target is populated/merged at once.
+        prefs.$syncFolderPath
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                if self?.prefs.iCloudSync == true {
+                    self?.state.syncSnippets(userInitiated: false)
+                }
             }
             .store(in: &cancellables)
 
         let t = Timer(timeInterval: 120, repeats: true) { _ in
-            MainActor.assumeIsolated { AppState.shared.syncICloud(userInitiated: false) }
+            MainActor.assumeIsolated { AppState.shared.syncSnippets(userInitiated: false) }
         }
         RunLoop.main.add(t, forMode: .common)
         syncTimer = t

@@ -140,17 +140,17 @@ struct SourceInfo {
             guard let self, self.snippetSaveToken == t else { return }
             self.persistence.save(self.snippets, to: AppPaths.snippetsFile)
         }
-        scheduleICloudSync()
+        scheduleSync()
     }
 
-    /// Debounced iCloud sync after a local change (snippet or folder order).
-    private func scheduleICloudSync() {
+    /// Debounced sync after a local change (snippet or folder order).
+    private func scheduleSync() {
         guard prefs.iCloudSync else { return }
         syncToken += 1
         let s = syncToken
         mainAfter(1.5) { [weak self] in
             guard let self, self.syncToken == s else { return }
-            self.syncICloud(userInitiated: false)
+            self.syncSnippets(userInitiated: false)
         }
     }
 
@@ -517,7 +517,7 @@ struct SourceInfo {
         prefs.snippetFolderOrder = order
         prefs.snippetFolderOrderUpdatedAt = AppState.folderOrderTimestamp()
         objectWillChange.send()
-        scheduleICloudSync()
+        scheduleSync()
     }
 
     /// Moves one folder up (`delta` -1) or down (`delta` 1) in display order.
@@ -583,7 +583,7 @@ struct SourceInfo {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !snippetFolders.contains(name) else { return false }
         prefs.snippetFolderNames.append(name)
-        if appendFolderToOrderIfNeeded(name) { scheduleICloudSync() }
+        if appendFolderToOrderIfNeeded(name) { scheduleSync() }
         objectWillChange.send()
         return true
     }
@@ -650,7 +650,7 @@ struct SourceInfo {
             scheduleSnippetSave()
         } else if created > 0 {
             objectWillChange.send()
-            scheduleICloudSync()
+            scheduleSync()
         }
         return (created, added, skipped)
     }
@@ -763,24 +763,49 @@ struct SourceInfo {
         iCloudRoot.appendingPathComponent("ClipPaw", isDirectory: true).appendingPathComponent("snippets.json")
     }
 
-    /// Two-way merge with `~/Library/Mobile Documents/com~apple~CloudDocs/ClipPaw/snippets.json`.
-    func syncICloud(userInitiated: Bool) {
+    /// The current sync target: the custom folder when one is chosen,
+    /// otherwise iCloud Drive.
+    var syncTarget: SyncTarget {
+        SyncTarget.resolve(customFolderPath: prefs.syncFolderPath,
+                           iCloudFile: AppState.iCloudSnippetsFile)
+    }
+
+    /// Two-way merge with the sync target's `snippets.json` — either
+    /// `~/Library/Mobile Documents/com~apple~CloudDocs/ClipPaw/snippets.json`
+    /// (iCloud) or `<custom folder>/snippets.json` (Google Drive /
+    /// OneDrive / Dropbox etc., for accounts that cannot use iCloud,
+    /// such as a Managed Apple Account syncing with Windows).
+    func syncSnippets(userInitiated: Bool) {
         guard prefs.iCloudSync else { return }
         let fm = FileManager.default
-        guard fm.fileExists(atPath: AppState.iCloudRoot.path) else {
-            if userInitiated { HUD.show(L10n.t("hud.iCloudMissing"), symbol: "exclamationmark.icloud") }
-            return
-        }
-        let file = AppState.iCloudSnippetsFile
+        let target = syncTarget
+        let file = target.file
         let dir = file.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        switch target {
+        case .iCloud:
+            guard fm.fileExists(atPath: AppState.iCloudRoot.path) else {
+                if userInitiated { HUD.show(L10n.t("hud.iCloudMissing"), symbol: "exclamationmark.icloud") }
+                return
+            }
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        // Evicted (not downloaded) file: request download and try later.
-        let placeholder = dir.appendingPathComponent(".snippets.json.icloud")
-        if !fm.fileExists(atPath: file.path), fm.fileExists(atPath: placeholder.path) {
-            try? fm.startDownloadingUbiquitousItem(at: file)
-            if userInitiated { HUD.show(L10n.t("hud.iCloudDownloading"), symbol: "icloud.and.arrow.down") }
-            return
+            // Evicted (not downloaded) file: request download and try later.
+            let placeholder = dir.appendingPathComponent(".snippets.json.icloud")
+            if !fm.fileExists(atPath: file.path), fm.fileExists(atPath: placeholder.path) {
+                try? fm.startDownloadingUbiquitousItem(at: file)
+                if userInitiated { HUD.show(L10n.t("hud.iCloudDownloading"), symbol: "icloud.and.arrow.down") }
+                return
+            }
+        case .customFolder:
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            } catch {
+                NSLog("ClipPaw: sync folder unavailable: \(error)")
+                if userInitiated {
+                    HUD.show(L10n.t("hud.syncFolderError"), symbol: "exclamationmark.triangle")
+                }
+                return
+            }
         }
 
         var remoteArchive: SnippetArchive?
@@ -789,8 +814,8 @@ struct SourceInfo {
                 let data = try Data(contentsOf: file)
                 remoteArchive = try SnippetArchive.decoder().decode(SnippetArchive.self, from: data)
             } catch {
-                NSLog("ClipPaw: iCloud snippets unreadable: \(error)")
-                if userInitiated { HUD.show(L10n.t("hud.iCloudError"), symbol: "exclamationmark.icloud") }
+                NSLog("ClipPaw: sync snippets unreadable: \(error)")
+                if userInitiated { showSyncError(target) }
                 return // never clobber a file we can't read
             }
         }
@@ -816,18 +841,35 @@ struct SourceInfo {
             && (remoteOrderUpdatedAt == nil || remoteOrderUpdatedAt! < localOrderUpdatedAt!)
             && (remoteArchive?.folderOrder != folderDisplayOrder
                 || remoteOrderUpdatedAt != localOrderUpdatedAt)
-        if merged != remote || orderNeedsWrite {
+        // Also write when the file does not exist yet, so the other
+        // device (e.g. Windows' file picker) has a file to point at
+        // even when there are no snippets yet.
+        if merged != remote || orderNeedsWrite || !fm.fileExists(atPath: file.path) {
             do {
                 let archive = SnippetArchive(version: 1, exportedAt: Date(), snippets: merged,
                                              folderOrder: folderDisplayOrder,
                                              folderOrderUpdatedAt: localOrderUpdatedAt)
                 try SnippetArchive.encoder().encode(archive).write(to: file, options: .atomic)
             } catch {
-                NSLog("ClipPaw: iCloud write failed: \(error)")
-                if userInitiated { HUD.show(L10n.t("hud.iCloudError"), symbol: "exclamationmark.icloud") }
+                NSLog("ClipPaw: sync write failed: \(error)")
+                if userInitiated { showSyncError(target) }
                 return
             }
         }
-        if userInitiated { HUD.show(L10n.t("hud.iCloudSynced"), symbol: "checkmark.icloud") }
+        if userInitiated {
+            if target.isICloud {
+                HUD.show(L10n.t("hud.iCloudSynced"), symbol: "checkmark.icloud")
+            } else {
+                HUD.show(L10n.t("hud.synced"), symbol: "arrow.triangle.2.circlepath")
+            }
+        }
+    }
+
+    private func showSyncError(_ target: SyncTarget) {
+        if target.isICloud {
+            HUD.show(L10n.t("hud.iCloudError"), symbol: "exclamationmark.icloud")
+        } else {
+            HUD.show(L10n.t("hud.syncError"), symbol: "exclamationmark.triangle")
+        }
     }
 }

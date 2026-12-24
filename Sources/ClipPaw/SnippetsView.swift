@@ -106,7 +106,7 @@ import UniformTypeIdentifiers
                         Button(L10n.t("snip.export")) { exportJSON() }
                         Button(L10n.t("clipy.button")) { ClipyMigration.start() }
                         if Prefs.shared.iCloudSync {
-                            Button(L10n.t("snip.syncNow")) { AppState.shared.syncICloud(userInitiated: true) }
+                            Button(L10n.t("snip.syncNow")) { AppState.shared.syncSnippets(userInitiated: true) }
                         }
                     }
                 }

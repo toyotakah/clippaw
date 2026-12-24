@@ -357,7 +357,40 @@ enum FolderOrdering {
     }
 }
 
-/// Portable snippet representation (import/export + iCloud file). Images are
+/// Where snippets sync to: iCloud Drive (default) or a user-chosen
+/// folder (Google Drive / OneDrive / Dropbox etc.), whose
+/// `snippets.json` is merged two-way exactly like the iCloud file.
+/// A custom folder is needed when iCloud cannot be used — e.g. a
+/// Managed Apple Account, which cannot sign in to iCloud for Windows.
+enum SyncTarget: Equatable {
+    case iCloud(file: URL)
+    case customFolder(folder: URL, file: URL)
+
+    var file: URL {
+        switch self {
+        case .iCloud(let file): return file
+        case .customFolder(_, let file): return file
+        }
+    }
+
+    var isICloud: Bool {
+        if case .iCloud = self { return true }
+        return false
+    }
+
+    /// Empty (or whitespace-only) custom path = iCloud, preserving the
+    /// behaviour of existing installs. A custom path may contain `~`.
+    static func resolve(customFolderPath: String, iCloudFile: URL) -> SyncTarget {
+        let trimmed = customFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .iCloud(file: iCloudFile) }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let folder = URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+        return .customFolder(folder: folder,
+                             file: folder.appendingPathComponent("snippets.json"))
+    }
+}
+
+/// Portable snippet representation (import/export + sync file). Images are
 /// embedded as PNG data (base64 in JSON).
 struct SnippetTransfer: Codable, Equatable, SyncRecord {
     var id: UUID

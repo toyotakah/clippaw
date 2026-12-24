@@ -110,7 +110,13 @@ final class Prefs: ObservableObject {
     @Published var screenshotsEnabled: Bool { didSet { d.set(screenshotsEnabled, forKey: "screenshotsEnabled") } }
     @Published var screenshotsFolder: String { didSet { d.set(screenshotsFolder, forKey: "screenshotsFolder") } }
     @Published var appRules: [AppRule] { didSet { saveRules() } }
+    /// Snippet sync on/off. The name predates custom sync folders and is
+    /// kept so existing installs keep their setting; it now gates sync
+    /// to whichever target `syncFolderPath` selects.
     @Published var iCloudSync: Bool { didSet { d.set(iCloudSync, forKey: "iCloudSync") } }
+    /// Custom sync folder (Google Drive / OneDrive / Dropbox etc.).
+    /// Empty = sync via iCloud Drive, as before.
+    @Published var syncFolderPath: String { didSet { d.set(syncFolderPath, forKey: "syncFolderPath") } }
     @Published var doubleCopyEnabled: Bool { didSet { d.set(doubleCopyEnabled, forKey: "doubleCopyEnabled") } }
     @Published var onboardingDone: Bool { didSet { d.set(onboardingDone, forKey: "onboardingDone") } }
     @Published var recordingPaused: Bool { didSet { d.set(recordingPaused, forKey: "recordingPaused") } }
@@ -182,6 +188,7 @@ final class Prefs: ObservableObject {
         screenshotsFolder = d.string(forKey: "screenshotsFolder") ?? Prefs.systemScreenshotFolder()
         appRules = Prefs.loadRules(d)
         iCloudSync = d.bool(forKey: "iCloudSync")
+        syncFolderPath = d.string(forKey: "syncFolderPath") ?? ""
         doubleCopyEnabled = d.bool(forKey: "doubleCopyEnabled")
         onboardingDone = d.bool(forKey: "onboardingDone")
         recordingPaused = d.bool(forKey: "recordingPaused")
