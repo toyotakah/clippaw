@@ -38,11 +38,13 @@ else
     -addext "basicConstraints=critical,CA:false" \
     -addext "keyUsage=critical,digitalSignature" \
     -addext "extendedKeyUsage=critical,codeSigning" >/dev/null 2>&1
-  P12_PASS="$(openssl rand -hex 24)"
+  # p12 はパスワードなしで作る（mktemp の 700 ディレクトリ内のみに存在し、
+  # 取り込み後すぐ削除する）。パスワードをコマンドライン引数に載せないため。
+  # -T で codesign を常時信頼させない: 署名のたびにキーチェーンの確認
+  # ダイアログが出ることで、他のプロセスが勝手にこの鍵で署名できない。
   openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
-    -name "$IDENTITY" -out "$TMP/identity.p12" -passout "pass:$P12_PASS"
-  security import "$TMP/identity.p12" -k "$KEYCHAIN" -P "$P12_PASS" \
-    -T /usr/bin/codesign
+    -name "$IDENTITY" -out "$TMP/identity.p12" -passout pass:
+  security import "$TMP/identity.p12" -k "$KEYCHAIN" -P ""
   rm -rf "$TMP"
   trap - EXIT
   echo "    生成してログインキーチェーンへ取り込みました"
