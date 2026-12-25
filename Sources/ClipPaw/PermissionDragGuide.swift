@@ -3,7 +3,7 @@ import SwiftUI
 import CoreGraphics
 
 /// Which privacy permission the drag guide is for.
-enum PermissionKind {
+@MainActor enum PermissionKind {
     case accessibility
     case screenRecording
 
