@@ -38,13 +38,13 @@ else
     -addext "basicConstraints=critical,CA:false" \
     -addext "keyUsage=critical,digitalSignature" \
     -addext "extendedKeyUsage=critical,codeSigning" >/dev/null 2>&1
-  # p12 はパスワードなしで作る（mktemp の 700 ディレクトリ内のみに存在し、
-  # 取り込み後すぐ削除する）。パスワードをコマンドライン引数に載せないため。
+  # PEM のまま取り込む（パスワードなし p12 は macOS の security import が
+  # MAC 検証で弾くため使わない）。秘密鍵ファイルは mktemp の 700
+  # ディレクトリ内のみに存在し、取り込み後すぐ削除する。
   # -T で codesign を常時信頼させない: 署名のたびにキーチェーンの確認
   # ダイアログが出ることで、他のプロセスが勝手にこの鍵で署名できない。
-  openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
-    -name "$IDENTITY" -out "$TMP/identity.p12" -passout pass:
-  security import "$TMP/identity.p12" -k "$KEYCHAIN" -P ""
+  security import "$TMP/key.pem" -k "$KEYCHAIN"
+  security import "$TMP/cert.pem" -k "$KEYCHAIN"
   rm -rf "$TMP"
   trap - EXIT
   echo "    生成してログインキーチェーンへ取り込みました"
