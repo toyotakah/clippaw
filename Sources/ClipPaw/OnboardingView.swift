@@ -9,9 +9,6 @@ import CoreGraphics
     @PawState private var screenGranted = CGPreflightScreenCaptureAccess()
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
-    static let accessibilityURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-    static let screenRecordingURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 14) {
@@ -31,7 +28,7 @@ import CoreGraphics
                 granted: axGranted,
                 request: {
                     PasteService.requestAccessibility()
-                    open(OnboardingView.accessibilityURL)
+                    PermissionDragGuide.show(.accessibility)
                 })
 
             permissionRow(
@@ -41,7 +38,7 @@ import CoreGraphics
                 granted: screenGranted,
                 request: {
                     _ = CGRequestScreenCaptureAccess()
-                    open(OnboardingView.screenRecordingURL)
+                    PermissionDragGuide.show(.screenRecording)
                 })
 
             VStack(alignment: .leading, spacing: 6) {
@@ -100,10 +97,6 @@ import CoreGraphics
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
-    }
-
-    private func open(_ s: String) {
-        if let url = URL(string: s) { NSWorkspace.shared.open(url) }
     }
 
     private func finish() {

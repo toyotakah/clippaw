@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 ROOT="$(pwd)"
 APP_NAME="ClipPaw"
 BUNDLE_ID="app.clippaw.mac"
-VERSION="1.4.0"
+VERSION="1.4.1"
 BUILD_NUMBER="$(date +%Y%m%d%H%M)"
 INSTALL=0
 
@@ -89,10 +89,24 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-# ---- Ad-hoc code signing ----
-echo "==> codesign (ad-hoc)"
-codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP"
+# ---- Code signing ----
+# CLIPPAW_SIGN_IDENTITY が設定されていればその証明書で署名する。
+# 同じ証明書で署名し続けることで、macOS の許可（アクセシビリティ等）が
+# アップデート後も引き継がれる。未設定の場合はアドホック署名になり、
+# 更新のたびに許可の付け直しが必要になる。
+SIGN_IDENTITY="${CLIPPAW_SIGN_IDENTITY:-}"
+if [ -n "$SIGN_IDENTITY" ]; then
+  echo "==> codesign ($SIGN_IDENTITY)"
+  codesign --force --deep --sign "$SIGN_IDENTITY" \
+    --identifier "$BUNDLE_ID" --options runtime --timestamp "$APP"
+else
+  echo "==> codesign (ad-hoc)"
+  echo "    注意: アドホック署名では更新後に許可が引き継がれません" >&2
+  codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP"
+fi
 codesign --verify --verbose=1 "$APP" || true
+echo "==> designated requirement:"
+codesign -d -r- "$APP" 2>&1 | sed 's/^/    /' || true
 
 if [ "$INSTALL" -eq 1 ]; then
   DEST="/Applications/$APP_NAME.app"

@@ -404,5 +404,11 @@ enum L10n {
         "onb.restartNote": ("権限を変更した後、反映されない場合は ClipPaw を再起動してください。アプリを再ビルドした場合は権限を付け直す必要があることがあります。", "If a permission doesn't take effect, restart ClipPaw. After rebuilding the app you may need to grant permissions again."),
         "onb.skip": ("スキップ", "Skip"),
         "onb.done": ("はじめる", "Get Started"),
+        "guide.axName": ("アクセシビリティ", "Accessibility"),
+        "guide.screenName": ("画面収録", "Screen Recording"),
+        "guide.dragTitle": ("↑ ClipPaw を上の%@のリストにドラッグしてください", "↑ Drag ClipPaw into the %@ list above"),
+        "guide.alreadyListed": ("一覧にすでに ClipPaw がある場合は、そのスイッチをオンにしてください。古い項目が残っていて効かない場合は、一覧から削除してからドラッグし直してください。", "If ClipPaw is already in the list, just turn its switch on. If an old entry doesn't take effect, remove it from the list and drag ClipPaw in again."),
+        "guide.screenRestart": ("画面収録は、許可した後に ClipPaw の再起動が必要な場合があります。", "Screen Recording may require restarting ClipPaw after you grant it."),
+        "guide.granted": ("%@を許可しました", "%@ granted"),
     ]
 }

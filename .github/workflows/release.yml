@@ -68,10 +68,14 @@ jobs:
           else
             NOTES=(--generate-notes)
           fi
+          # 下書きで作成する。CI のアドホック署名アセットを公開前に
+          # ローカル署名版（sign-release.command）で上書きし、手動で公開する。
+          # 秘密鍵は開発者の Mac のキーチェーンから出さない。
           gh release create "$GITHUB_REF_NAME" \
             "dist/ClipPaw-$VERSION-mac.zip" \
             "dist/ClipPaw-$VERSION.dmg" \
             dist/SHA256SUMS.txt \
             --title "ClipPaw $VERSION" \
             --verify-tag \
+            --draft \
             "${NOTES[@]}"

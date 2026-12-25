@@ -1,0 +1,93 @@
+#!/bin/bash
+# ClipPaw リリース用ローカル署名スクリプト（ダブルクリックで実行）
+#
+# 目的: 毎回同じ自己署名証明書で署名することで、macOS の許可
+# （アクセシビリティ・画面収録）がアップデート後も引き継がれるようにする。
+#
+# セキュリティ方針:
+# - 秘密鍵はこの Mac のログインキーチェーンの中だけに置く。
+#   GitHub Secrets やリポジトリには絶対に入れない。
+# - 証明書がなければこの Mac 上で生成してキーチェーンへ取り込み、
+#   一時ファイル（秘密鍵・p12）は取り込み後に削除する。
+# - Apple 公証は受けていないため、初回インストール時の
+#   右クリック →「開く」は引き続き必要。
+#
+# 使い方:
+#   1. タグを push する（CI が下書きリリースを作る）
+#   2. このスクリプトをダブルクリックする
+#   3. 表示される gh コマンドで署名済みアセットを下書きへ上書きアップロード
+#   4. GitHub 上で下書きを公開する
+set -euo pipefail
+
+cd "$(dirname "$0")"
+ROOT="$(pwd)"
+IDENTITY="ClipPaw Signing"
+KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+
+echo "==> 署名用証明書を確認: $IDENTITY"
+if security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null | grep -q "\"$IDENTITY\""; then
+  echo "    既存の証明書を使います"
+else
+  echo "    証明書がありません。この Mac 上で自己署名証明書を生成します"
+  TMP="$(mktemp -d)"
+  trap 'rm -rf "$TMP"' EXIT
+  # コード署名専用の自己署名証明書（有効期間10年）
+  openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -days 3650 \
+    -subj "/CN=$IDENTITY" \
+    -addext "basicConstraints=critical,CA:false" \
+    -addext "keyUsage=critical,digitalSignature" \
+    -addext "extendedKeyUsage=critical,codeSigning" >/dev/null 2>&1
+  P12_PASS="$(openssl rand -hex 24)"
+  openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
+    -name "$IDENTITY" -out "$TMP/identity.p12" -passout "pass:$P12_PASS"
+  security import "$TMP/identity.p12" -k "$KEYCHAIN" -P "$P12_PASS" \
+    -T /usr/bin/codesign
+  rm -rf "$TMP"
+  trap - EXIT
+  echo "    生成してログインキーチェーンへ取り込みました"
+  echo "    ※ この証明書を失うと、次回更新時に許可の付け直しが1回必要になります。"
+  echo "      キーチェーンアクセスで「$IDENTITY」を .p12 書き出しして、"
+  echo "      パスワード付きで安全な場所にバックアップしておくことを推奨します。"
+fi
+
+echo "==> 署名付きビルド"
+CLIPPAW_SIGN_IDENTITY="$IDENTITY" bash build-app.sh
+
+echo "==> 署名の識別子を確認（certificate leaf になっていれば許可が引き継がれます）"
+DR="$(codesign -d -r- "$ROOT/ClipPaw.app" 2>&1)"
+echo "    $DR"
+case "$DR" in
+  *"certificate leaf"*) echo "    OK: 証明書に紐づいた識別子です" ;;
+  *) echo "    エラー: 識別子が証明書に紐づいていません（cdhash のまま）" >&2; exit 1 ;;
+esac
+codesign --verify --deep --strict "$ROOT/ClipPaw.app"
+echo "    署名検証 OK"
+
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/ClipPaw.app/Contents/Info.plist")"
+echo "==> パッケージ作成 (v$VERSION)"
+mkdir -p dist
+ditto -c -k --keepParent ClipPaw.app "dist/ClipPaw-$VERSION-mac.zip"
+STAGE="$(mktemp -d)/ClipPaw"
+mkdir -p "$STAGE"
+ditto ClipPaw.app "$STAGE/ClipPaw.app"
+ln -s /Applications "$STAGE/Applications"
+cp INSTALL.txt "$STAGE/INSTALL.txt"
+hdiutil create -volname "ClipPaw $VERSION" -srcfolder "$STAGE" -ov -format UDZO \
+  "dist/ClipPaw-$VERSION.dmg" >/dev/null
+(cd dist && shasum -a 256 "ClipPaw-$VERSION.dmg" "ClipPaw-$VERSION-mac.zip" > SHA256SUMS.txt)
+cat dist/SHA256SUMS.txt
+
+cat <<EOF
+
+==> 完了。署名済みアセットを下書きリリースへ上書きアップロードしてください:
+
+  gh release upload v$VERSION \\
+    dist/ClipPaw-$VERSION-mac.zip \\
+    dist/ClipPaw-$VERSION.dmg \\
+    dist/SHA256SUMS.txt \\
+    --clobber --repo toyotakah/clippaw
+
+アップロード後、GitHub で下書きを公開してください。
+この署名版で一度許可し直せば、以降の更新では許可が引き継がれます。
+EOF
