@@ -156,10 +156,23 @@ enum ImageStore {
 /// serial background queue.
 final class Persistence {
     let key: SymmetricKey
+    /// True when the storage key exists but could not be read. In that
+    /// state nothing is loaded, moved aside, saved or deleted, so the
+    /// encrypted data survives until the key is readable again.
+    let keyUnavailable: Bool
     private let queue = DispatchQueue(label: "app.clippaw.persistence", qos: .utility)
 
     init() {
-        key = KeyStore.loadOrCreateKey()
+        switch KeyStore.loadOrCreateKey() {
+        case .key(let k):
+            key = k
+            keyUnavailable = false
+        case .unavailable:
+            // Placeholder only; never used to encrypt/decrypt real data
+            // because every entry point below checks `keyUnavailable`.
+            key = SymmetricKey(size: .bits256)
+            keyUnavailable = true
+        }
     }
 
     private static func encoder() -> JSONEncoder {
@@ -175,6 +188,7 @@ final class Persistence {
     }
 
     func load<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
+        guard !keyUnavailable else { return nil }
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
             let data = try EncryptedFile.read(from: url, key: key)
@@ -190,6 +204,7 @@ final class Persistence {
     }
 
     func save<T: Encodable>(_ value: T, to url: URL) {
+        guard !keyUnavailable else { return }
         let key = self.key
         guard let data = try? Persistence.encoder().encode(value) else { return }
         queue.async {
@@ -203,6 +218,7 @@ final class Persistence {
 
     /// Deletes a file after any pending writes to it.
     func remove(_ url: URL) {
+        guard !keyUnavailable else { return }
         queue.async {
             try? FileManager.default.removeItem(at: url)
         }

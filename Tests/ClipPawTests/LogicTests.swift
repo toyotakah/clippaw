@@ -20,7 +20,10 @@ final class PlaceholderTests: XCTestCase {
         let date = Calendar(identifier: .gregorian).date(from: comps) ?? Date()
         let out = Placeholders.fill("Hi {{name}} — {{date}} {{time}} [{{clipboard}}] {{missing}}!",
                                     values: ["name": "Aki"], now: date, clipboard: "CB")
-        XCTAssertEqual(out, "Hi Aki — 2026-03-09 07:05 [CB] !")
+        // No value supplied → the token stays visible instead of vanishing.
+        XCTAssertEqual(out, "Hi Aki — 2026-03-09 07:05 [CB] {{missing}}!")
+        // An explicit empty value (blank form field) still clears it.
+        XCTAssertEqual(Placeholders.fill("a{{x}}b", values: ["x": ""]), "ab")
     }
 
     func testFillNoTokensIsIdentity() {
@@ -155,19 +158,59 @@ final class SyncMergeTests: XCTestCase {
         XCTAssertTrue(merged.contains { $0.name == "only remote" })
     }
 
-    func testTieKeepsLocalAndTombstonesPropagate() {
+    func testTieBreakIsDeterministicAndTombstonesPropagate() {
         let id = UUID()
         let t = Date(timeIntervalSince1970: 5000)
         var local = Snippet(id: id, name: "L", text: "", date: t)
         local.updatedAt = t
         var remote = local
         remote.name = "R"
-        XCTAssertEqual(SyncMerge.merge(local: [local], remote: [remote]).first?.name, "L")
+        // Same winner whichever side is local, so devices converge.
+        let ab = SyncMerge.merge(local: [local], remote: [remote]).first?.name
+        let ba = SyncMerge.merge(local: [remote], remote: [local]).first?.name
+        XCTAssertEqual(ab, ba)
+        XCTAssertEqual(ab, "R")
 
         var deleted = local
         deleted.isDeleted = true
         deleted.updatedAt = t.addingTimeInterval(10)
         XCTAssertEqual(SyncMerge.merge(local: [local], remote: [deleted]).first?.isDeleted, true)
+    }
+
+    func testSameContentIgnoresOrder() {
+        let a = Snippet(name: "a", text: "1")
+        let b = Snippet(name: "b", text: "2")
+        XCTAssertTrue(SyncMerge.sameContent([a, b], [b, a]))
+        var changed = b
+        changed.text = "3"
+        XCTAssertFalse(SyncMerge.sameContent([a, b], [a, changed]))
+        XCTAssertFalse(SyncMerge.sameContent([a], [a, b]))
+        XCTAssertFalse(SyncMerge.sameContent([a, a], [a, a]))
+    }
+
+    func testArchiveKeepsFractionalSecondsAndReadsLegacyDates() throws {
+        let when = Date(timeIntervalSince1970: 1_767_000_000.123)
+        var s = Snippet(name: "x", text: "y", date: when)
+        s.updatedAt = when
+        let transfer = SnippetTransfer(id: s.id, name: s.name, folder: "", text: "y",
+                                       imagePNG: nil, createdAt: when, updatedAt: when,
+                                       isDeleted: false, sortOrder: nil)
+        let archive = SnippetArchive(version: 1, exportedAt: when, snippets: [transfer])
+        let data = try SnippetArchive.encoder().encode(archive)
+        XCTAssertTrue(String(decoding: data, as: UTF8.self).contains(".123"))
+        let back = try SnippetArchive.decoder().decode(SnippetArchive.self, from: data)
+        XCTAssertEqual(back.snippets.first?.updatedAt.timeIntervalSince1970 ?? 0,
+                       when.timeIntervalSince1970, accuracy: 0.001)
+
+        // Whole-second dates from older versions still decode.
+        let legacy = """
+        {"version":1,"exportedAt":"2026-12-22T08:09:45Z","snippets":[
+          {"id":"\(UUID().uuidString)","name":"old","folder":"","text":"hi",
+           "createdAt":"2026-12-22T08:09:45Z","updatedAt":"2026-12-22T08:09:45Z",
+           "isDeleted":false}]}
+        """
+        let decoded = try SnippetArchive.decoder().decode(SnippetArchive.self, from: Data(legacy.utf8))
+        XCTAssertEqual(decoded.snippets.first?.name, "old")
     }
 }
 
@@ -391,6 +434,27 @@ final class LinkTitleTests: XCTestCase {
         // SVG skipped; apple-touch-icon used only as a fallback.
         XCTAssertEqual(LinkTitleFetcher.parseIconHref("<link rel=\"apple-touch-icon\" href=\"/t.png\"><link rel=\"icon\" href=\"/i.svg\">"), "/t.png")
         XCTAssertNil(LinkTitleFetcher.parseIconHref("<html><head></head></html>"))
+    }
+
+    func testIsFetchableBlocksPrivateAndQueryURLs() {
+        func fetchable(_ s: String) -> Bool {
+            URL(string: s).map { LinkTitleFetcher.isFetchable($0) } ?? false
+        }
+        XCTAssertTrue(fetchable("https://example.com/article"))
+        XCTAssertTrue(fetchable("http://sub.example.co.jp/a/b"))
+        XCTAssertFalse(fetchable("https://example.com/reset?token=abc"))
+        XCTAssertFalse(fetchable("https://user:pass@example.com/"))
+        XCTAssertFalse(fetchable("http://localhost:8080/admin"))
+        XCTAssertFalse(fetchable("http://127.0.0.1/"))
+        XCTAssertFalse(fetchable("http://10.0.0.5/"))
+        XCTAssertFalse(fetchable("http://172.16.0.1/"))
+        XCTAssertFalse(fetchable("http://172.31.255.255/"))
+        XCTAssertTrue(fetchable("http://172.32.0.1/"))
+        XCTAssertFalse(fetchable("http://192.168.1.1/"))
+        XCTAssertFalse(fetchable("http://169.254.1.1/"))
+        XCTAssertFalse(fetchable("http://nas.local/"))
+        XCTAssertFalse(fetchable("http://[::1]/"))
+        XCTAssertFalse(fetchable("ftp://example.com/file"))
     }
 
     func testDefaultIconURL() {

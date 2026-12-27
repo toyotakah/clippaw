@@ -120,6 +120,11 @@ enum ClipClassifier {
 protocol SyncRecord {
     var id: UUID { get }
     var updatedAt: Date { get }
+    /// Deterministic serialization of the content (excluding `updatedAt`)
+    /// used to break `updatedAt` ties the same way on every device, so
+    /// two devices that edited in the same instant converge instead of
+    /// each keeping its own copy forever.
+    var tieBreakKey: String { get }
 }
 
 struct Snippet: Codable, Identifiable, Equatable, SyncRecord {
@@ -153,6 +158,13 @@ struct Snippet: Codable, Identifiable, Equatable, SyncRecord {
     }
 
     var searchableText: String { [name, folder, text].joined(separator: "\n") }
+
+    var tieBreakKey: String {
+        [name, folder, text, imageFile ?? "", isDeleted ? "1" : "0",
+         sortOrder.map { String($0) } ?? "",
+         String(createdAt.timeIntervalSince1970)]
+            .joined(separator: "\u{1F}")
+    }
 }
 
 /// Display ordering for snippets: folder first (manual folder order when
@@ -404,6 +416,14 @@ struct SnippetTransfer: Codable, Equatable, SyncRecord {
     /// Manual position within the folder; nil in archives written before
     /// manual ordering existed.
     var sortOrder: Double?
+
+    var tieBreakKey: String {
+        [name, folder, text, isDeleted ? "1" : "0",
+         sortOrder.map { String($0) } ?? "",
+         String(createdAt.timeIntervalSince1970),
+         imagePNG?.base64EncodedString() ?? ""]
+            .joined(separator: "\u{1F}")
+    }
 }
 
 struct SnippetArchive: Codable {
@@ -417,43 +437,84 @@ struct SnippetArchive: Codable {
     var folderOrder: [String]? = nil
     var folderOrderUpdatedAt: Date? = nil
 
+    /// Fractional seconds are kept so same-second edits on two devices
+    /// still order correctly; the decoder also accepts the whole-second
+    /// ISO8601 written by older versions (and the Windows build).
+    private static func isoFormatter(fractional: Bool) -> ISO8601DateFormatter {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = fractional
+            ? [.withInternetDateTime, .withFractionalSeconds]
+            : [.withInternetDateTime]
+        return f
+    }
+
     static func encoder() -> JSONEncoder {
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        e.dateEncodingStrategy = .iso8601
+        let f = isoFormatter(fractional: true)
+        e.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(f.string(from: date))
+        }
         return e
     }
 
     static func decoder() -> JSONDecoder {
         let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
+        let fractional = isoFormatter(fractional: true)
+        let whole = isoFormatter(fractional: false)
+        d.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let s = try container.decode(String.self)
+            if let date = fractional.date(from: s) ?? whole.date(from: s) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(
+                in: container, debugDescription: "Unrecognized date: \(s)")
+        }
         return d
     }
 }
 
 enum SyncMerge {
-    /// Merge two record lists by id; the record with the newer `updatedAt` wins.
-    /// On ties the local record wins. Output order: local order first, then new remote records.
+    /// The winner of two versions of one record: newer `updatedAt`, and
+    /// on a tie the larger `tieBreakKey` — the same choice on both
+    /// devices regardless of which side is "local".
+    static func winner<T: SyncRecord>(_ a: T, _ b: T) -> T {
+        if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt ? a : b }
+        return a.tieBreakKey >= b.tieBreakKey ? a : b
+    }
+
+    /// Merge two record lists by id. Output order: local order first,
+    /// then new remote records (order only; compare with `sameContent`).
     static func merge<T: SyncRecord>(local: [T], remote: [T]) -> [T] {
         var remoteByID: [UUID: T] = [:]
         for r in remote {
-            if let existing = remoteByID[r.id], existing.updatedAt >= r.updatedAt { continue }
-            remoteByID[r.id] = r
+            remoteByID[r.id] = remoteByID[r.id].map { winner($0, r) } ?? r
         }
         var result: [T] = []
         var seen = Set<UUID>()
         for l in local where !seen.contains(l.id) {
             seen.insert(l.id)
-            if let r = remoteByID[l.id], r.updatedAt > l.updatedAt {
-                result.append(r)
-            } else {
-                result.append(l)
-            }
+            result.append(remoteByID[l.id].map { winner(l, $0) } ?? l)
         }
         for r in remote where !seen.contains(r.id) {
             seen.insert(r.id)
             if let best = remoteByID[r.id] { result.append(best) }
         }
         return result
+    }
+
+    /// Order-independent content equality (same ids, equal records).
+    /// Used for the sync write-back decision so a mere ordering
+    /// difference never rewrites the file back and forth.
+    static func sameContent<T: SyncRecord & Equatable>(_ a: [T], _ b: [T]) -> Bool {
+        guard a.count == b.count else { return false }
+        var byID: [UUID: T] = [:]
+        for r in a {
+            guard byID[r.id] == nil else { return false }
+            byID[r.id] = r
+        }
+        return b.allSatisfy { byID[$0.id] == $0 }
     }
 }

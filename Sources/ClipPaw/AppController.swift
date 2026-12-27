@@ -97,7 +97,11 @@ import UniformTypeIdentifiers
         RunLoop.main.add(t, forMode: .common)
         syncTimer = t
 
-        if !prefs.onboardingDone {
+        if state.persistence.keyUnavailable {
+            mainAfter(0.4) {
+                HUD.show(L10n.t("hud.keyUnavailable"), symbol: "key.slash", duration: 5)
+            }
+        } else if !prefs.onboardingDone {
             mainAfter(0.4) { AppController.shared.showOnboarding() }
         }
 
@@ -252,7 +256,10 @@ import UniformTypeIdentifiers
 
     func togglePause() {
         prefs.recordingPaused.toggle()
-        if !prefs.recordingPaused { monitor.resync() }
+        if !prefs.recordingPaused {
+            monitor.resync()
+            screenshots.markCurrentAsKnown()
+        }
         HUD.show(prefs.recordingPaused ? L10n.t("hud.paused") : L10n.t("hud.resumed"),
                  symbol: prefs.recordingPaused ? "pause.circle" : "play.circle")
     }
@@ -358,7 +365,14 @@ import UniformTypeIdentifiers
             return
         }
         if let data = pb.data(forType: .png) ?? pb.data(forType: .tiff), let cg = OCRService.cgImage(from: data) {
-            let itemID = state.items.first(where: { $0.kind == .image })?.id
+            // Only offer "Save to History" for the history item that
+            // actually holds this image (same normalization + hash as
+            // ingest); otherwise saving would overwrite an unrelated item.
+            var itemID: UUID?
+            if let norm = ImageStore.normalizeToPNG(data) {
+                let hash = ContentHash.forImageData(norm.png)
+                itemID = state.items.first(where: { $0.kind == .image && $0.contentHash == hash })?.id
+            }
             showImageEditor(image: cg, itemID: itemID, target: target)
         }
     }
@@ -660,6 +674,23 @@ import UniformTypeIdentifiers
         }
         panel.show()
         panel.model.source = .files
+    }
+
+    /// Confirmation before deleting pinned and/or multiple items.
+    /// Single unpinned deletions stay frictionless.
+    func confirmDelete(count: Int, includesPinned: Bool) -> Bool {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = includesPinned
+            ? L10n.t("delete.confirmPinned")
+            : L10n.f("delete.confirmMany", count)
+        if includesPinned && count > 1 {
+            alert.informativeText = L10n.f("delete.confirmMany", count)
+        }
+        alert.addButton(withTitle: L10n.t("action.delete"))
+        alert.addButton(withTitle: L10n.t("common.cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     /// "Clear History…" from the panel's "…" menu (NSAlert: robust from a non-activating panel).

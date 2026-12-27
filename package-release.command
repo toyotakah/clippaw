@@ -3,7 +3,7 @@
 # in ./dist (DMG + ZIP + SHA256SUMS). Output also goes to package.log.
 cd "$(dirname "$0")" || exit 1
 ROOT="$(pwd)"
-VERSION="1.3.0"
+VERSION="$(sed -n 's/^VERSION="\(.*\)"/\1/p' "$ROOT/build-app.sh" | head -1)"
 DIST="$ROOT/dist"
 LOG="$ROOT/package.log"
 

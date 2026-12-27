@@ -263,10 +263,10 @@ import UniformTypeIdentifiers
 
     @ViewBuilder private func chipContextMenu(_ src: PanelSource) -> some View {
         switch src {
-        case .snippets:
+        case .snippets(let folder):
             Button(L10n.t("snip.newMenu")) {
                 AppController.shared.panel.hide()
-                AppController.shared.showSnippets(newSnippet: true)
+                AppController.shared.showSnippets(newSnippet: true, newInFolder: folder)
             }
             Button(L10n.t("menu.snippets")) {
                 AppController.shared.panel.hide()
@@ -360,10 +360,10 @@ import UniformTypeIdentifiers
                 .multilineTextAlignment(.center)
             if model.query.isEmpty {
                 switch model.source {
-                case .snippets:
+                case .snippets(let folder):
                     Button(L10n.t("snip.newMenu")) {
                         AppController.shared.panel.hide()
-                        AppController.shared.showSnippets(newSnippet: true)
+                        AppController.shared.showSnippets(newSnippet: true, newInFolder: folder)
                     }
                     .controlSize(.small)
                 case .files:
@@ -418,7 +418,13 @@ import UniformTypeIdentifiers
                 Button(L10n.t("action.openLink")) { NSWorkspace.shared.open(url) }
             }
             Divider()
-            Button(L10n.t("action.delete"), role: .destructive) { state.delete([item.id]) }
+            Button(L10n.t("action.delete"), role: .destructive) {
+                if item.pinned {
+                    AppController.shared.panel.hide()
+                    guard AppController.shared.confirmDelete(count: 1, includesPinned: true) else { return }
+                }
+                state.delete([item.id])
+            }
         case .snippet(let s):
             Button(L10n.t("action.edit")) {
                 AppController.shared.panel.hide()

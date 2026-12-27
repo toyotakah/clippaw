@@ -287,12 +287,21 @@ final class PreviewPanel: NSPanel {
         let nextIndex = min(model.cursorIndex ?? 0, max(0, model.rows.count - rows.count - 1))
         var clipIDs: [UUID] = []
         var snippetIDs: [UUID] = []
+        var includesPinned = false
         for r in rows {
             switch r {
-            case .clip(let c): clipIDs.append(c.id)
+            case .clip(let c):
+                clipIDs.append(c.id)
+                if c.pinned { includesPinned = true }
             case .snippet(let s): snippetIDs.append(s.id)
             case .file: break
             }
+        }
+        let deletable = clipIDs.count + snippetIDs.count
+        if deletable > 1 || includesPinned {
+            hide()
+            guard AppController.shared.confirmDelete(count: deletable,
+                                                     includesPinned: includesPinned) else { return }
         }
         if !clipIDs.isEmpty { AppState.shared.delete(clipIDs) }
         if !snippetIDs.isEmpty { AppState.shared.deleteSnippets(snippetIDs) }

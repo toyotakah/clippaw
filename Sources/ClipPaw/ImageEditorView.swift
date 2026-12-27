@@ -334,8 +334,12 @@ enum ImageExportFormat: String, CaseIterable, Identifiable {
     }
 
     private func saveToHistory(_ id: UUID) {
-        guard let png = ImageOps.encode(doc.image, type: .png) else { NSSound.beep(); return }
-        AppState.shared.updateImage(id, png: png, width: doc.image.width, height: doc.image.height)
+        guard let png = ImageOps.encode(doc.image, type: .png),
+              AppState.shared.updateImage(id, png: png, width: doc.image.width, height: doc.image.height) else {
+            NSSound.beep()
+            HUD.show(L10n.t("editor.saveFailed"), symbol: "exclamationmark.triangle")
+            return
+        }
         EditorDrafts.shared.clear()
         HUD.show(L10n.t("hud.saved"))
         close()

@@ -31,9 +31,19 @@ import AppKit
         return urls.filter { exts.contains($0.pathExtension.lowercased()) }
     }
 
+    /// Marks everything currently in the folder as seen, so screenshots
+    /// taken while recording was paused are not added after resuming.
+    func markCurrentAsKnown() {
+        guard let folder else { return }
+        known.formUnion(listImages(in: folder).map { $0.lastPathComponent })
+    }
+
     func scan() {
         guard let folder else { return }
-        if Prefs.shared.recordingPaused { return }
+        if Prefs.shared.recordingPaused {
+            markCurrentAsKnown()
+            return
+        }
         let now = Date()
         for url in listImages(in: folder) where !known.contains(url.lastPathComponent) {
             let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])

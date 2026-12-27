@@ -126,18 +126,37 @@ import AppKit
         if let last = history.popLast() { text = last }
     }
 
+    private var isEmpty: Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private func copy() {
+        guard !isEmpty else {
+            error = L10n.t("editor.emptyText")
+            NSSound.beep()
+            return
+        }
+        error = nil
         AppController.shared.outputText(text, paste: false, target: nil)
     }
 
     private func saveToHistory(_ id: UUID) {
-        AppState.shared.updateText(id, text: text)
+        guard AppState.shared.updateText(id, text: text) else {
+            error = L10n.t(isEmpty ? "editor.emptyText" : "editor.saveFailed")
+            NSSound.beep()
+            return
+        }
         EditorDrafts.shared.clear()
         HUD.show(L10n.t("hud.saved"))
         close()
     }
 
     private func paste() {
+        guard !isEmpty else {
+            error = L10n.t("editor.emptyText")
+            NSSound.beep()
+            return
+        }
         let value = text
         let target = self.target
         EditorDrafts.shared.clear()

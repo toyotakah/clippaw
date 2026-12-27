@@ -196,12 +196,18 @@ enum SettingsPage: String, CaseIterable, Identifiable {
                 }
             }
 
-            Picker(L10n.t("settings.keepFor"), selection: $prefs.maxDays) {
+            Picker(L10n.t("settings.keepFor"), selection: retentionBinding(
+                get: { prefs.maxDays },
+                set: { prefs.maxDays = $0 },
+                policy: { RetentionPolicy(maxItems: max(0, prefs.maxItems), maxDays: max(0, $0), maxImageDays: 0) })) {
                 ForEach(options(Prefs.dayOptions, current: prefs.maxDays), id: \.self) { n in
                     Text(Self.daysLabel(n)).tag(n)
                 }
             }
-            Picker(L10n.t("settings.maxItemsPicker"), selection: $prefs.maxItems) {
+            Picker(L10n.t("settings.maxItemsPicker"), selection: retentionBinding(
+                get: { prefs.maxItems },
+                set: { prefs.maxItems = $0 },
+                policy: { RetentionPolicy(maxItems: max(0, $0), maxDays: max(0, prefs.maxDays), maxImageDays: 0) })) {
                 ForEach(options(Prefs.itemOptions, current: prefs.maxItems), id: \.self) { n in
                     Text(Self.itemsLabel(n)).tag(n)
                 }
@@ -250,6 +256,26 @@ enum SettingsPage: String, CaseIterable, Identifiable {
                 Button(L10n.t("settings.clearButton")) { AppController.shared.runClearHistoryAlert() }
             }
         }
+    }
+
+    /// Retention pickers confirm before a change that would immediately
+    /// delete history items; cancelling leaves the setting untouched.
+    private func retentionBinding(get: @escaping () -> Int,
+                                  set: @escaping (Int) -> Void,
+                                  policy: @escaping (Int) -> RetentionPolicy) -> Binding<Int> {
+        Binding(get: get, set: { newValue in
+            guard newValue != get() else { return }
+            let removed = Retention.prune(state.items, policy: policy(newValue)).removed.count
+            if removed > 0 {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = L10n.f("settings.retentionConfirm", removed)
+                alert.addButton(withTitle: L10n.t("settings.retentionApply"))
+                alert.addButton(withTitle: L10n.t("common.cancel"))
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+            }
+            set(newValue)
+        })
     }
 
     private func options(_ base: [Int], current: Int) -> [Int] {
@@ -491,6 +517,7 @@ enum RetentionLabels {
     @PawState private var newFolderName = ""
     @PawState private var askICloud = false
     @PawState private var dropTargetID: UUID?
+    @PawState private var dropTargetFolder: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -562,8 +589,16 @@ enum RetentionLabels {
                     folderRow(name: f.isEmpty ? L10n.t("section.noFolder") : f,
                               symbol: f.isEmpty ? "tray" : "folder.fill",
                               color: f.isEmpty ? .gray : FolderColor.color(for: f),
-                              count: state.snippetCount(inFolder: f), movable: true)
+                              count: state.snippetCount(inFolder: f), movable: f)
                         .tag(Entry.snippets(f))
+                        .background(dropTargetFolder == f ? Color.accentColor.opacity(0.15) : Color.clear)
+                        .dropDestination(for: String.self) { items, _ in
+                            guard let raw = items.first, raw.hasPrefix("folder:") else { return false }
+                            state.moveSnippetFolder(String(raw.dropFirst("folder:".count)), to: index)
+                            return true
+                        } isTargeted: { targeted in
+                            dropTargetFolder = targeted ? f : nil
+                        }
                         .contextMenu {
                             Button(L10n.t("snip.moveUp")) { state.moveSnippetFolder(f, by: -1) }
                                 .disabled(index == 0)
@@ -578,7 +613,6 @@ enum RetentionLabels {
                             }
                         }
                 }
-                .onMove { state.moveSnippetFolders(from: $0, to: $1) }
             }
             Section(L10n.t("snipPage.finderFolders")) {
                 ForEach(prefs.userFolders, id: \.self) { path in
@@ -607,8 +641,10 @@ enum RetentionLabels {
         .listStyle(.sidebar)
     }
 
+    /// `movable` is the snippet folder name whose ≡ handle drags to
+    /// reorder (nil = not reorderable, e.g. Finder folders).
     private func folderRow(name: String, symbol: String, color: Color, count: Int?,
-                           movable: Bool = false) -> some View {
+                           movable: String? = nil) -> some View {
         HStack(spacing: 6) {
             Image(systemName: symbol).foregroundStyle(color)
             Text(name).lineLimit(1)
@@ -616,9 +652,11 @@ enum RetentionLabels {
             if let count {
                 Text("\(count)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
-            if movable {
+            if let movable {
                 Image(systemName: "line.3.horizontal")
                     .foregroundStyle(.tertiary)
+                    .contentShape(Rectangle())
+                    .draggable("folder:" + movable)
                     .help(L10n.t("snipPage.reorderHelp"))
             }
         }
@@ -699,6 +737,15 @@ enum RetentionLabels {
                                 .disabled(index == 0)
                             Button(L10n.t("snip.moveDown")) { state.moveSnippet(s.id, by: 1) }
                                 .disabled(index == list.count - 1)
+                            Divider()
+                            Button(L10n.t("action.delete"), role: .destructive) {
+                                state.deleteSnippets([s.id])
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(L10n.t("action.delete"), role: .destructive) {
+                                state.deleteSnippets([s.id])
+                            }
                         }
                     }
                 }

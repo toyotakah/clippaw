@@ -68,6 +68,9 @@ struct SourceInfo {
     // MARK: Load / save
 
     func load() {
+        // Storage key unreadable: show nothing and touch nothing (no
+        // seeding, pruning or orphan cleanup) until it is readable again.
+        guard !persistence.keyUnavailable else { return }
         items = (persistence.load([ClipItem].self, from: AppPaths.historyFile) ?? [])
             .sorted { $0.updatedAt > $1.updatedAt }
         snippets = persistence.load([Snippet].self, from: AppPaths.snippetsFile) ?? []
@@ -126,8 +129,19 @@ struct SourceInfo {
             (L10n.t("sample.thanks.name"), L10n.t("sample.thanks.text")),
             (L10n.t("sample.stamp.name"), "{{date}} {{time}}"),
         ]
+        // Deterministic ids + timestamps: two fresh devices seeding
+        // before their first sync merge into one copy, not duplicates.
+        let seededAt = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01
+        let sampleIDs = [
+            "C119A000-0000-4000-8000-000000000000",
+            "C119A000-0000-4000-8000-000000000001",
+            "C119A000-0000-4000-8000-000000000002",
+            "C119A000-0000-4000-8000-000000000003",
+        ]
         for (i, s) in samples.enumerated() {
-            snippets.append(Snippet(name: s.0, folder: folder, text: s.1,
+            let id = UUID(uuidString: sampleIDs[i]) ?? UUID()
+            snippets.append(Snippet(id: id, name: s.0, folder: folder, text: s.1,
+                                    date: seededAt,
                                     sortOrder: Double(i) * SnippetOrdering.step))
         }
         persistence.save(snippets, to: AppPaths.snippetsFile)
@@ -320,26 +334,28 @@ struct SourceInfo {
         scheduleHistorySave()
     }
 
+    // Image files of removed records are not deleted here: the metadata
+    // save is debounced, so deleting the file first could leave a saved
+    // record pointing at a missing image after a crash. Orphan cleanup
+    // on the next launch removes unreferenced files.
     func delete(_ ids: [UUID]) {
         let set = Set(ids)
-        for item in items where set.contains(item.id) {
-            ImageStore.delete(item.imageFile)
-        }
         items.removeAll { set.contains($0.id) }
         scheduleHistorySave()
     }
 
-    func updateText(_ id: UUID, text: String) {
+    /// Returns false when nothing was saved (item gone / empty text).
+    @discardableResult
+    func updateText(_ id: UUID, text: String) -> Bool {
         guard let idx = items.firstIndex(where: { $0.id == id }),
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         let hash = ContentHash.forText(text)
         if let dup = items.firstIndex(where: { $0.contentHash == hash && $0.id != id }) {
             // Editing into an existing value: drop the duplicate (keep pin if any).
             if items[dup].pinned { items[idx].pinned = true }
-            ImageStore.delete(items[dup].imageFile)
             items.remove(at: dup)
         }
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return false }
         items[i].text = text
         items[i].kind = ClipClassifier.kind(for: text)
         items[i].contentHash = hash
@@ -350,13 +366,14 @@ struct SourceInfo {
         items.insert(updated, at: 0)
         scheduleHistorySave()
         enrich(updated)
+        return true
     }
 
-    func updateImage(_ id: UUID, png: Data, width: Int, height: Int) {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        let oldFile = items[idx].imageFile
-        guard let file = ImageStore.save(png: png) else { return }
-        ImageStore.delete(oldFile)
+    /// Returns false when nothing was saved (item gone / write failed).
+    @discardableResult
+    func updateImage(_ id: UUID, png: Data, width: Int, height: Int) -> Bool {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return false }
+        guard let file = ImageStore.save(png: png) else { return false }
         items[idx].imageFile = file
         items[idx].imageWidth = width
         items[idx].imageHeight = height
@@ -367,6 +384,7 @@ struct SourceInfo {
         items.insert(updated, at: 0)
         scheduleHistorySave()
         enrich(updated)
+        return true
     }
 
     /// Adds imported history items (e.g. from Clipy; image files already saved), keeping their
@@ -400,7 +418,6 @@ struct SourceInfo {
 
     func clearHistory(keepPinned: Bool) {
         let removed = items.filter { !(keepPinned && $0.pinned) }
-        removed.forEach { ImageStore.delete($0.imageFile) }
         let removedIDs = Set(removed.map { $0.id })
         items.removeAll { removedIDs.contains($0.id) }
         scheduleHistorySave()
@@ -409,7 +426,6 @@ struct SourceInfo {
     func prune() {
         let result = Retention.prune(items, policy: prefs.retentionPolicy)
         guard !result.removed.isEmpty else { return }
-        result.removed.forEach { ImageStore.delete($0.imageFile) }
         items = result.kept
         scheduleHistorySave()
     }
@@ -507,12 +523,7 @@ struct SourceInfo {
 
     // MARK: Folder ordering
 
-    /// Whole-second timestamp: the archive format has second precision, and
-    /// keeping the local value at the same precision prevents the sync
-    /// write-back check from seeing a permanent difference.
-    private static func folderOrderTimestamp() -> Date {
-        Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
-    }
+    private static func folderOrderTimestamp() -> Date { Date() }
 
     /// Reorders the folders themselves (drag in a list; `destination`
     /// follows SwiftUI `onMove` semantics). The full current display order
@@ -529,6 +540,16 @@ struct SourceInfo {
         prefs.snippetFolderOrderUpdatedAt = AppState.folderOrderTimestamp()
         objectWillChange.send()
         scheduleSync()
+    }
+
+    /// Moves one folder to `target` position in display order (explicit
+    /// ≡-handle drag in the settings folder list).
+    func moveSnippetFolder(_ name: String, to target: Int) {
+        let list = folderDisplayOrder
+        guard let idx = list.firstIndex(of: name),
+              list.indices.contains(target), idx != target else { return }
+        moveSnippetFolders(from: IndexSet(integer: idx),
+                           to: idx < target ? target + 1 : target)
     }
 
     /// Moves one folder up (`delta` -1) or down (`delta` 1) in display order.
@@ -579,7 +600,7 @@ struct SourceInfo {
     func deleteSnippets(_ ids: [UUID]) {
         let set = Set(ids)
         for i in snippets.indices where set.contains(snippets[i].id) {
-            ImageStore.delete(snippets[i].imageFile)
+            // Image file left for orphan cleanup after the tombstone is saved.
             snippets[i].isDeleted = true
             snippets[i].imageFile = nil
             snippets[i].text = ""
@@ -705,6 +726,21 @@ struct SourceInfo {
                         sortOrder: s.sortOrder)
     }
 
+    /// Local transfers for a merge against `remote`: when a snippet's
+    /// image file cannot be read locally, carry the remote image over
+    /// instead of letting the merge/write-back strip it from the file.
+    private func transfersPreservingImages(remote: [SnippetTransfer]) -> [SnippetTransfer] {
+        let remoteByID = Dictionary(remote.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return snippets.map { s in
+            var t = transfer(s)
+            if t.imagePNG == nil, s.imageFile != nil, !s.isDeleted,
+               let remoteImage = remoteByID[s.id]?.imagePNG {
+                t.imagePNG = remoteImage
+            }
+            return t
+        }
+    }
+
     private func snippet(from t: SnippetTransfer) -> Snippet {
         var s = Snippet(id: t.id, name: t.name, folder: t.folder, text: t.text, imageFile: nil,
                         date: t.createdAt, sortOrder: t.sortOrder)
@@ -718,6 +754,12 @@ struct SourceInfo {
                 ImageStore.invalidate(name)
             }
             s.imageFile = name
+        } else if !t.isDeleted, let current = snippets.first(where: { $0.id == t.id }),
+                  let file = current.imageFile {
+            // The winning record carries no image bytes (e.g. the other
+            // device could not read its file); keep the local image
+            // rather than silently turning this into a text snippet.
+            s.imageFile = file
         }
         return s
     }
@@ -758,7 +800,8 @@ struct SourceInfo {
     func importSnippets(from url: URL) throws -> Int {
         let data = try Data(contentsOf: url)
         let archive = try SnippetArchive.decoder().decode(SnippetArchive.self, from: data)
-        let merged = SyncMerge.merge(local: snippets.map { transfer($0) }, remote: archive.snippets)
+        let merged = SyncMerge.merge(local: transfersPreservingImages(remote: archive.snippets),
+                                     remote: archive.snippets)
         snippets = merged.map { snippet(from: $0) }
         mergeFolderOrder(from: archive)
         materializeSnippetOrder()
@@ -787,7 +830,9 @@ struct SourceInfo {
     /// OneDrive / Dropbox etc., for accounts that cannot use iCloud,
     /// such as a Managed Apple Account syncing with Windows).
     func syncSnippets(userInitiated: Bool) {
-        guard prefs.iCloudSync else { return }
+        // With the storage key unreadable the local list is empty;
+        // syncing would wipe the shared file.
+        guard prefs.iCloudSync, !persistence.keyUnavailable else { return }
         let fm = FileManager.default
         let target = syncTarget
         let file = target.file
@@ -831,10 +876,10 @@ struct SourceInfo {
             }
         }
         let remote = remoteArchive?.snippets ?? []
-        let local = snippets.map { transfer($0) }
+        let local = transfersPreservingImages(remote: remote)
         let merged = SyncMerge.merge(local: local, remote: remote)
         let adoptedOrder = remoteArchive.map { mergeFolderOrder(from: $0) } ?? false
-        if merged != local {
+        if !SyncMerge.sameContent(merged, local) {
             snippets = merged.map { snippet(from: $0) }
             materializeSnippetOrder()
             persistence.save(snippets, to: AppPaths.snippetsFile)
@@ -855,7 +900,7 @@ struct SourceInfo {
         // Also write when the file does not exist yet, so the other
         // device (e.g. Windows' file picker) has a file to point at
         // even when there are no snippets yet.
-        if merged != remote || orderNeedsWrite || !fm.fileExists(atPath: file.path) {
+        if !SyncMerge.sameContent(merged, remote) || orderNeedsWrite || !fm.fileExists(atPath: file.path) {
             do {
                 let archive = SnippetArchive(version: 1, exportedAt: Date(), snippets: merged,
                                              folderOrder: folderDisplayOrder,

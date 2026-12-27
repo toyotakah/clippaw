@@ -65,7 +65,10 @@ enum Placeholders {
     }
 
     /// Replace every token. Built-ins are resolved from `now` / `clipboard`;
-    /// custom names come from `values` (missing → empty string).
+    /// custom names come from `values`. A custom name with no value (the
+    /// multi-paste / drag paths, where no form is shown) is left as-is
+    /// instead of silently becoming an empty string; the form passes an
+    /// explicit empty string when the user leaves a field blank.
     static func fill(_ text: String, values: [String: String], now: Date = Date(), clipboard: String = "") -> String {
         let toks = tokens(in: text)
         if toks.isEmpty { return text }
@@ -77,7 +80,7 @@ enum Placeholders {
             case "date" where values[t.name] == nil: out += dateString(now)
             case "time" where values[t.name] == nil: out += timeString(now)
             case "clipboard" where values[t.name] == nil: out += clipboard
-            default: out += values[t.name] ?? ""
+            default: out += values[t.name] ?? String(text[t.range])
             }
             cursor = t.range.upperBound
         }

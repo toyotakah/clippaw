@@ -11,8 +11,17 @@ enum KeyStore {
 
     private static var fallbackURL: URL { AppPaths.support.appendingPathComponent(".storage-key") }
 
-    static func loadOrCreateKey() -> SymmetricKey {
-        var query: [String: Any] = [
+    /// Result of obtaining the storage key. `.unavailable` means a key may
+    /// exist but could not be read (Keychain denied/locked, corrupt item):
+    /// the caller must NOT generate a replacement key or overwrite the
+    /// encrypted data, or the existing history/snippets become unreadable.
+    enum LoadResult {
+        case key(SymmetricKey)
+        case unavailable(OSStatus)
+    }
+
+    private static func readKeychain() -> (status: OSStatus, key: SymmetricKey?) {
+        let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
@@ -22,31 +31,46 @@ enum KeyStore {
         var out: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &out)
         if status == errSecSuccess, let data = out as? Data, data.count == 32 {
-            return SymmetricKey(data: data)
+            return (status, SymmetricKey(data: data))
+        }
+        return (status, nil)
+    }
+
+    static func loadOrCreateKey() -> LoadResult {
+        let (status, existing) = readKeychain()
+        if let existing { return .key(existing) }
+
+        // A previous run may have fallen back to the key file. A readable
+        // fallback key is safe to use even if the Keychain read failed.
+        if let fileKey = readFallbackKey() { return .key(fileKey) }
+
+        // Only a definite "no such item" (and no fallback file at all)
+        // means first run. Any other failure — denied, locked, corrupt
+        // item, unreadable fallback file — keeps the data untouched.
+        let fallbackExists = FileManager.default.fileExists(atPath: fallbackURL.path)
+        guard status == errSecItemNotFound, !fallbackExists else {
+            NSLog("ClipPaw: storage key unavailable (status \(status), fallback file \(fallbackExists)); keeping existing data untouched")
+            return .unavailable(status)
         }
 
-        // A previous run may have fallen back to the key file.
-        if let fileKey = readFallbackKey() { return fileKey }
-
-        if status == errSecItemNotFound {
-            let key = SymmetricKey(size: .bits256)
-            let keyData = key.withUnsafeBytes { Data($0) }
-            query.removeValue(forKey: kSecReturnData as String)
-            query.removeValue(forKey: kSecMatchLimit as String)
-            query[kSecValueData as String] = keyData
-            query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            query[kSecAttrLabel as String] = "ClipPaw storage key"
-            let addStatus = SecItemAdd(query as CFDictionary, nil)
-            if addStatus == errSecSuccess { return key }
-            NSLog("ClipPaw: SecItemAdd failed (\(addStatus)); using fallback key file")
-            writeFallbackKey(keyData)
-            return key
-        }
-
-        NSLog("ClipPaw: SecItemCopyMatching failed (\(status)); using fallback key file")
         let key = SymmetricKey(size: .bits256)
-        writeFallbackKey(key.withUnsafeBytes { Data($0) })
-        return key
+        let keyData = key.withUnsafeBytes { Data($0) }
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: keyData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecAttrLabel as String: "ClipPaw storage key",
+        ]
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecSuccess { return .key(key) }
+        if addStatus == errSecDuplicateItem, let raced = readKeychain().key {
+            return .key(raced)
+        }
+        NSLog("ClipPaw: SecItemAdd failed (\(addStatus)); using fallback key file")
+        if writeFallbackKey(keyData) { return .key(key) }
+        return .unavailable(addStatus)
     }
 
     private static func readFallbackKey() -> SymmetricKey? {
@@ -54,12 +78,15 @@ enum KeyStore {
         return SymmetricKey(data: data)
     }
 
-    private static func writeFallbackKey(_ data: Data) {
+    @discardableResult
+    private static func writeFallbackKey(_ data: Data) -> Bool {
         do {
             try data.write(to: fallbackURL, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fallbackURL.path)
+            return true
         } catch {
             NSLog("ClipPaw: failed to write fallback key: \(error)")
+            return false
         }
     }
 }

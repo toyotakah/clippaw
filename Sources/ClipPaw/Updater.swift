@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import Security
 
 // MARK: - GitHub release model
 
@@ -110,6 +111,7 @@ enum UpdateError: LocalizedError {
     case noAsset
     case checksumMissing
     case checksumMismatch
+    case signingMismatch
     case unzip(String)
     case badBundle(String)
     case replace(String)
@@ -124,6 +126,7 @@ enum UpdateError: LocalizedError {
         case .noAsset: return L10n.t("update.err.noAsset")
         case .checksumMissing: return L10n.t("update.err.checksumMissing")
         case .checksumMismatch: return L10n.t("update.err.checksum")
+        case .signingMismatch: return L10n.t("update.err.signing")
         case .unzip(let s): return L10n.f("update.err.unzip", s)
         case .badBundle(let s): return L10n.f("update.err.bundle", s)
         case .replace(let s): return L10n.f("update.err.replace", s)
@@ -149,7 +152,8 @@ enum UpdateStep {
 struct InstallJob {
     var zipURL: URL
     var zipName: String
-    var checksumsURL: URL?
+    /// SHA256SUMS.txt is required: an update without it is refused.
+    var checksumsURL: URL
     var version: String
     var bundleURL: URL
     var bundleID: String
@@ -261,6 +265,22 @@ enum UpdateInstaller {
         return (p.terminationStatus, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    /// DER data of the leaf signing certificate, or nil when the bundle
+    /// is ad-hoc signed / unsigned / its signature does not validate.
+    static func leafCertificate(of bundleURL: URL) -> Data? {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &code) == errSecSuccess,
+              let code,
+              SecStaticCodeCheckValidity(code, SecCSFlags(), nil) == errSecSuccess else { return nil }
+        var info: CFDictionary?
+        let flags = SecCSFlags(rawValue: UInt32(kSecCSSigningInformation))
+        guard SecCodeCopySigningInformation(code, flags, &info) == errSecSuccess,
+              let dict = info as NSDictionary?,
+              let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],
+              let leaf = certs.first else { return nil }
+        return SecCertificateCopyData(leaf) as Data
+    }
+
     /// True when the running copy can't be replaced in place (DMG, App Translocation,
     /// read-only volume, no write permission, or not running from an .app bundle).
     static func cannotUpdateInPlace(_ bundleURL: URL, expectedBundleID: String) -> Bool {
@@ -305,13 +325,11 @@ enum UpdateInstaller {
             try download(job.zipURL, to: zip) { report(.download, $0) }
 
             report(.verify, nil)
-            if let sumsURL = job.checksumsURL {
-                let text = String(decoding: try fetch(sumsURL), as: UTF8.self)
-                guard let expected = UpdateLogic.parseChecksums(text)[job.zipName] else {
-                    throw UpdateError.checksumMissing
-                }
-                guard try sha256Hex(of: zip) == expected else { throw UpdateError.checksumMismatch }
+            let text = String(decoding: try fetch(job.checksumsURL), as: UTF8.self)
+            guard let expected = UpdateLogic.parseChecksums(text)[job.zipName] else {
+                throw UpdateError.checksumMissing
             }
+            guard try sha256Hex(of: zip) == expected else { throw UpdateError.checksumMismatch }
 
             report(.extract, nil)
             try fm.createDirectory(at: extracted, withIntermediateDirectories: true)
@@ -338,6 +356,13 @@ enum UpdateInstaller {
             let exe = info?["CFBundleExecutable"] as? String ?? "ClipPaw"
             guard fm.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/" + exe).path) else {
                 throw UpdateError.badBundle("executable missing")
+            }
+            // When the running copy is certificate-signed, the update
+            // must be signed with the same leaf certificate (ad-hoc
+            // local builds have no leaf and skip this check).
+            if let currentLeaf = leafCertificate(of: job.bundleURL),
+               leafCertificate(of: app) != currentLeaf {
+                throw UpdateError.signingMismatch
             }
             // Not fatal: the attribute is usually absent (URLSession doesn't quarantine).
             run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app.path])
@@ -564,8 +589,11 @@ enum UpdateInstaller {
             showError(L10n.t("update.failed"), UpdateError.noAsset, releasePage: page)
             return
         }
-        let sums = release.assets.first { $0.name == UpdateLogic.checksumsAssetName }
-        let job = InstallJob(zipURL: zip.downloadURL, zipName: zip.name, checksumsURL: sums?.downloadURL,
+        guard let sums = release.assets.first(where: { $0.name == UpdateLogic.checksumsAssetName }) else {
+            showError(L10n.t("update.failed"), UpdateError.checksumMissing, releasePage: page)
+            return
+        }
+        let job = InstallJob(zipURL: zip.downloadURL, zipName: zip.name, checksumsURL: sums.downloadURL,
                              version: version, bundleURL: bundleURL, bundleID: Updater.bundleID)
 
         phase = .updating

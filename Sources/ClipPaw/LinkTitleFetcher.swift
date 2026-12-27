@@ -13,9 +13,69 @@ enum LinkTitleFetcher {
     static let maxIconBytes = 256 * 1024
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko)"
 
+    /// Only plain public http(s) URLs are fetched: no query string (it
+    /// may carry a one-time token that a GET would consume), no
+    /// credentials, and no private/local destinations (SSRF guard for
+    /// copied links).
     static func isFetchable(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else { return false }
-        return scheme == "http" || scheme == "https"
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
+        if let query = url.query, !query.isEmpty { return false }
+        if url.user != nil || url.password != nil { return false }
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        return !isPrivateHost(host)
+    }
+
+    static func isPrivateHost(_ rawHost: String) -> Bool {
+        var host = rawHost.lowercased()
+        if host.hasSuffix(".") { host.removeLast() }
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") {
+            return true
+        }
+        // IPv6 literals (URL.host strips the brackets).
+        if host.contains(":") {
+            return host == "::1" || host == "::"
+                || host.hasPrefix("fe8") || host.hasPrefix("fe9")
+                || host.hasPrefix("fea") || host.hasPrefix("feb")
+                || host.hasPrefix("fc") || host.hasPrefix("fd")
+        }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4,
+              parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isNumber } }),
+              let a = Int(parts[0]), let b = Int(parts[1]),
+              (0...255).contains(a), (0...255).contains(b),
+              parts.allSatisfy({ (Int($0) ?? 256) <= 255 }) else {
+            // A single numeric label ("2130706433") or hex form can also
+            // encode an IPv4 address; refuse anything that is not a
+            // plain dotted hostname.
+            return !host.contains(".") && host.allSatisfy { $0.isNumber || $0 == "x" || ("a"..."f").contains($0) }
+        }
+        switch a {
+        case 0, 10, 127: return true
+        case 172: return (16...31).contains(b)
+        case 192: return b == 168
+        case 169: return b == 254
+        default: return false
+        }
+    }
+
+    /// Session whose redirects are re-checked against `isFetchable`, so a
+    /// public URL cannot bounce the fetch onto a private address.
+    private static let session: URLSession = {
+        URLSession(configuration: .default, delegate: RedirectGuard.shared, delegateQueue: nil)
+    }()
+
+    private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+        static let shared = RedirectGuard()
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            if let url = request.url, LinkTitleFetcher.isFetchable(url) {
+                completionHandler(request)
+            } else {
+                completionHandler(nil)
+            }
+        }
     }
 
     /// `completion` runs on a background queue.
@@ -24,7 +84,7 @@ enum LinkTitleFetcher {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
-        let task = URLSession.shared.dataTask(with: req) { data, response, _ in
+        let task = session.dataTask(with: req) { data, response, _ in
             guard let data, let response else { completion(LinkMetadata()); return }
             let finalURL = response.url ?? url
             let fallbackIcon = defaultIconURL(for: finalURL)
@@ -61,7 +121,7 @@ enum LinkTitleFetcher {
         guard isFetchable(url) else { completion(nil); return }
         var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let task = URLSession.shared.dataTask(with: req) { data, response, _ in
+        let task = session.dataTask(with: req) { data, response, _ in
             guard let data, !data.isEmpty, data.count <= maxIconBytes else { completion(nil); return }
             if let http = response as? HTTPURLResponse, http.statusCode >= 400 { completion(nil); return }
             if let mime = response?.mimeType?.lowercased(), mime.contains("html") || mime.contains("svg") {

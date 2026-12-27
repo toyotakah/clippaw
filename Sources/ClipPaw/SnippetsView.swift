@@ -12,6 +12,10 @@ import UniformTypeIdentifiers
     @PawState private var folder = ""
     @PawState private var text = ""
     @PawState private var dirty = false
+    /// Snippet currently loaded into the editor (selection may already
+    /// have moved on when autosave runs).
+    @PawState private var loadedID: UUID?
+    @PawState private var dropTargetID: UUID?
 
     private let startWithNew: Bool
     /// Folder for the snippet created by `startWithNew` (nil = folder of the current selection).
@@ -57,9 +61,19 @@ import UniformTypeIdentifiers
                                     Spacer()
                                     Image(systemName: "line.3.horizontal")
                                         .foregroundStyle(.tertiary)
+                                        .contentShape(Rectangle())
+                                        .draggable(s.id.uuidString)
                                         .help(L10n.t("snipPage.reorderHelp"))
                                 }
                                 .tag(s.id)
+                                .background(dropTargetID == s.id ? Color.accentColor.opacity(0.15) : Color.clear)
+                                .dropDestination(for: String.self) { items, _ in
+                                    guard let raw = items.first, let dragged = UUID(uuidString: raw) else { return false }
+                                    state.moveSnippet(dragged, to: index, inFolder: g.folder)
+                                    return true
+                                } isTargeted: { targeted in
+                                    dropTargetID = targeted ? s.id : nil
+                                }
                                 .contextMenu {
                                     Button(L10n.t("snip.moveUp")) { state.moveSnippet(s.id, by: -1) }
                                         .disabled(index == 0)
@@ -67,7 +81,6 @@ import UniformTypeIdentifiers
                                         .disabled(index == g.snippets.count - 1)
                                 }
                             }
-                            .onMove { state.moveSnippets(inFolder: g.folder, from: $0, to: $1) }
                         } header: {
                             // Positions count among the visible sections
                             // only; hidden folders (empty, or No Folder
@@ -121,7 +134,14 @@ import UniformTypeIdentifiers
         .onAppear {
             if startWithNew { newSnippet(in: newFolder) } else { load(selection) }
         }
-        .onChange(of: selection) { _, newValue in load(newValue) }
+        .onChange(of: selection) { _, newValue in
+            // Autosave unsaved edits instead of silently discarding them.
+            if dirty, let loadedID, loadedID != newValue { saveLoaded() }
+            load(newValue)
+        }
+        .onDisappear {
+            if dirty { saveLoaded() }
+        }
     }
 
     @ViewBuilder private var editor: some View {
@@ -188,10 +208,12 @@ import UniformTypeIdentifiers
 
     private func load(_ id: UUID?) {
         guard let id, let s = state.snippet(id) else {
+            loadedID = nil
             name = ""; folder = ""; text = ""
             mainAfter(0) { dirty = false }
             return
         }
+        loadedID = id
         name = s.name
         folder = s.folder
         text = s.text
@@ -199,8 +221,12 @@ import UniformTypeIdentifiers
         mainAfter(0.05) { dirty = false }
     }
 
-    private func save() {
-        guard let s = selected else { return }
+    private func save() { saveLoaded() }
+
+    /// Saves the editor contents back to the snippet they were loaded
+    /// from (not whatever happens to be selected now).
+    private func saveLoaded() {
+        guard let loadedID, let s = state.snippet(loadedID) else { return }
         var updated = s
         updated.name = name.trimmingCharacters(in: .whitespaces)
         updated.folder = folder.trimmingCharacters(in: .whitespaces)
@@ -219,6 +245,8 @@ import UniformTypeIdentifiers
 
     private func deleteSelected() {
         guard let s = selected else { return }
+        dirty = false
+        loadedID = nil
         state.deleteSnippets([s.id])
         selection = state.visibleSnippets.first?.id
     }
