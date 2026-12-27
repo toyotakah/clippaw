@@ -483,6 +483,17 @@ struct SourceInfo {
         scheduleSnippetSave()
     }
 
+    /// Moves one snippet to `target` position within its folder (explicit
+    /// drag-and-drop in the settings list, where List `onMove` dragging
+    /// does not start reliably next to the row's button/gestures).
+    func moveSnippet(_ id: UUID, to target: Int, inFolder folder: String) {
+        let list = visibleSnippets(inFolder: folder)
+        guard let idx = list.firstIndex(where: { $0.id == id }),
+              list.indices.contains(target), idx != target else { return }
+        moveSnippets(inFolder: folder, from: IndexSet(integer: idx),
+                     to: idx < target ? target + 1 : target)
+    }
+
     /// Moves one snippet up (`delta` -1) or down (`delta` 1) within its folder.
     func moveSnippet(_ id: UUID, by delta: Int) {
         guard let snippet = snippet(id) else { return }

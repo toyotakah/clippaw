@@ -490,6 +490,7 @@ enum RetentionLabels {
     @PawState private var askNewFolder = false
     @PawState private var newFolderName = ""
     @PawState private var askICloud = false
+    @PawState private var dropTargetID: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -660,6 +661,9 @@ enum RetentionLabels {
                             Image(systemName: "line.3.horizontal")
                                 .foregroundStyle(.tertiary)
                                 .frame(width: 18)
+                                .contentShape(Rectangle())
+                                .draggable(s.id.uuidString)
+                                .help(L10n.t("snipPage.reorderHelp"))
                             Image(systemName: s.imageFile != nil ? "photo" : (Placeholders.hasPlaceholders(s.text) ? "curlybraces" : "text.alignleft"))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 18)
@@ -677,7 +681,15 @@ enum RetentionLabels {
                             .buttonStyle(.borderless)
                         }
                         .contentShape(Rectangle())
+                        .background(dropTargetID == s.id ? Color.accentColor.opacity(0.15) : Color.clear)
                         .onTapGesture(count: 2) { AppController.shared.showSnippets(select: s.id) }
+                        .dropDestination(for: String.self) { items, _ in
+                            guard let raw = items.first, let dragged = UUID(uuidString: raw) else { return false }
+                            state.moveSnippet(dragged, to: index, inFolder: folder)
+                            return true
+                        } isTargeted: { targeted in
+                            dropTargetID = targeted ? s.id : nil
+                        }
                         .contextMenu {
                             Button(L10n.t("action.editShort")) {
                                 AppController.shared.showSnippets(select: s.id)
@@ -689,7 +701,6 @@ enum RetentionLabels {
                                 .disabled(index == list.count - 1)
                         }
                     }
-                    .onMove { state.moveSnippets(inFolder: folder, from: $0, to: $1) }
                 }
             }
         }

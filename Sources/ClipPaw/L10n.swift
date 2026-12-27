@@ -279,7 +279,7 @@ enum L10n {
         "snipPage.snippetFolders": ("スニペット", "Snippets"),
         "snipPage.finderFolders": ("Finder のフォルダ", "Finder Folders"),
         "snipPage.deleteFolder": ("フォルダを削除（中身は「フォルダなし」へ）", "Delete Folder (snippets move to No Folder)"),
-        "snipPage.reorderHelp": ("ドラッグで並び替えできます（右クリックで上下移動も可）", "Drag to reorder (or right-click to move up/down)"),
+        "snipPage.reorderHelp": ("左の≡をドラッグで並び替えできます（右クリックで上下移動も可）", "Drag the ≡ handle to reorder (or right-click to move up/down)"),
         "snipPage.noFiles": ("ファイルがありません", "No files"),
         "snipPage.iCloudOn": ("同期: オン（iCloud Drive）", "Sync: on (iCloud Drive)"),
         "snipPage.syncOnCustom": ("同期: オン（カスタムフォルダ）", "Sync: on (custom folder)"),
