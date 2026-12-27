@@ -80,16 +80,30 @@ hdiutil create -volname "ClipPaw $VERSION" -srcfolder "$STAGE" -ov -format UDZO 
 (cd dist && shasum -a 256 "ClipPaw-$VERSION.dmg" "ClipPaw-$VERSION-mac.zip" > SHA256SUMS.txt)
 cat dist/SHA256SUMS.txt
 
+echo ""
+echo "==> 下書きリリースへ署名済みアセットをアップロード"
+# 下書きは所有アカウントからしか見えないため、アップロード前に切り替える
+# （仕事用アカウントがアクティブだと release not found になる）。
+if command -v gh >/dev/null 2>&1 && gh auth switch --user toyotakah >/dev/null 2>&1; then
+  if gh release upload "v$VERSION" \
+      "dist/ClipPaw-$VERSION-mac.zip" \
+      "dist/ClipPaw-$VERSION.dmg" \
+      "dist/SHA256SUMS.txt" \
+      --clobber --repo toyotakah/clippaw; then
+    echo "    アップロード完了。あとは下書きを公開するだけです。"
+    exit 0
+  fi
+  echo "    アップロードに失敗しました。下書きが作成済みか確認してください。" >&2
+else
+  echo "    gh が toyotakah で使えないため、手動でアップロードしてください:" >&2
+fi
 cat <<EOF
 
-==> 完了。署名済みアセットを下書きリリースへ上書きアップロードしてください:
-
+  gh auth switch --user toyotakah
   gh release upload v$VERSION \\
     dist/ClipPaw-$VERSION-mac.zip \\
     dist/ClipPaw-$VERSION.dmg \\
     dist/SHA256SUMS.txt \\
     --clobber --repo toyotakah/clippaw
-
-アップロード後、GitHub で下書きを公開してください。
-この署名版で一度許可し直せば、以降の更新では許可が引き継がれます。
 EOF
+exit 1
