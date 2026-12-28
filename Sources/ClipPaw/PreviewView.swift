@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 /// Content of the preview panel shown to the right of the history panel.
 /// Single selection: content card + metadata line + footer (pin, Edit ⌘E).
@@ -231,6 +232,9 @@ import AppKit
                         .font(.system(size: 13 * scale))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .onHover { inside in
+                            if inside { NSCursor.iBeam.push() } else { NSCursor.pop() }
+                        }
                 }
             }
         }
@@ -296,7 +300,16 @@ import AppKit
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func fileView(_ url: URL) -> some View {
+    @ViewBuilder private func fileView(_ url: URL) -> some View {
+        if !compact, ImageOps.isImageFile(url) {
+            // Fresh state (width etc.) for every file.
+            ImageFileConvertView(url: url).id(url)
+        } else {
+            fileIconView(url)
+        }
+    }
+
+    private func fileIconView(_ url: URL) -> some View {
         VStack(spacing: 8) {
             Spacer(minLength: 0)
             Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
@@ -313,5 +326,116 @@ import AppKit
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// Preview of an image file in a Finder folder: thumbnail plus resize /
+/// format conversion that copies the result (the file itself is untouched).
+/// The preview panel never becomes key, so the width is set with a stepper
+/// and presets instead of a text field.
+@MainActor struct ImageFileConvertView: View {
+    let url: URL
+    @PawState private var thumbnail: NSImage?
+    @PawState private var originalWidth = 0
+    @PawState private var originalHeight = 0
+    @PawState private var width = 0
+    @PawState private var format: ImageExportFormat = .png
+    @PawState private var loaded = false
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Group {
+                if let thumbnail {
+                    Image(nsImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                } else {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                        .resizable()
+                        .frame(width: 96, height: 96)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Text(url.lastPathComponent).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                .truncationMode(.middle)
+            if originalWidth > 0 {
+                controls
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .onAppear(perform: load)
+    }
+
+    private var controls: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Text(L10n.t("img.width")).font(.system(size: 11))
+                Stepper(value: $width, in: 1...20000, step: 10) {
+                    Text("\(width) × \(scaledHeight) px")
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                }
+                .fixedSize()
+                Menu {
+                    ForEach([100, 75, 50, 25], id: \.self) { percent in
+                        Button("\(percent)%") {
+                            width = max(1, Int((Double(originalWidth) * Double(percent) / 100).rounded()))
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help(L10n.t("preview.convertScaleHelp"))
+            }
+            HStack(spacing: 8) {
+                Picker(L10n.t("img.format"), selection: $format) {
+                    ForEach(ImageExportFormat.available) { f in Text(f.label).tag(f) }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+                Button(L10n.t("preview.convertCopy")) { convertAndCopy() }
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private var scaledHeight: Int {
+        guard originalWidth > 0 else { return 0 }
+        return max(1, Int((Double(originalHeight) * Double(width) / Double(originalWidth)).rounded()))
+    }
+
+    private func load() {
+        guard !loaded else { return }
+        loaded = true
+        if let size = ImageOps.pixelSize(of: url) {
+            originalWidth = size.width
+            originalHeight = size.height
+            width = size.width
+        }
+        if let cg = ImageOps.thumbnail(of: url, maxPixel: 900) {
+            thumbnail = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
+    }
+
+    private func convertAndCopy() {
+        let w = width
+        let chosen = format
+        guard w > 0, w <= 20000, let source = ImageOps.loadOriented(url) else { fail(); return }
+        let resized: CGImage? = w == source.width ? source : ImageOps.resize(source, width: w)
+        guard let image = resized, let data = ImageOps.encode(image, type: chosen.utType) else { fail(); return }
+        if chosen == .png {
+            PasteService.write(.image(data))
+        } else {
+            PasteService.write(.typedImage(type: NSPasteboard.PasteboardType(chosen.utType.identifier), data: data))
+        }
+        HUD.show(L10n.t("hud.copied"), symbol: "doc.on.clipboard")
+    }
+
+    private func fail() {
+        NSSound.beep()
+        HUD.show(L10n.t("hud.convertFailed"), symbol: "exclamationmark.triangle")
     }
 }

@@ -2,13 +2,14 @@ import Foundation
 import Vision
 import ImageIO
 
-/// On-device text recognition (Japanese + English). Call from a background queue.
+/// On-device text recognition (the user's preferred languages + Japanese +
+/// English). Call from a background queue.
 enum OCRService {
     static func recognize(_ image: CGImage) -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
-        request.recognitionLanguages = ["ja-JP", "en-US"]
+        request.recognitionLanguages = languages(for: request)
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         do {
             try handler.perform([request])
@@ -19,6 +20,15 @@ enum OCRService {
         let observations = (request.results ?? []).compactMap { $0 as? VNRecognizedTextObservation }
         let lines = observations.compactMap { $0.topCandidates(1).first?.string }
         return lines.joined(separator: "\n")
+    }
+
+    /// Preferred-language list, limited to what this OS's recognizer supports
+    /// (an unsupported language would make the request fail).
+    private static func languages(for request: VNRecognizeTextRequest) -> [String] {
+        let wanted = OCRLanguages.recognitionLanguages(preferred: Locale.preferredLanguages)
+        guard let supported = try? request.supportedRecognitionLanguages() else { return wanted }
+        let usable = wanted.filter { supported.contains($0) }
+        return usable.isEmpty ? OCRLanguages.fallback : usable
     }
 
     static func recognize(fileURL: URL) -> String {

@@ -98,6 +98,99 @@ enum ImageOps {
         return ctx.makeImage()
     }
 
+    /// Numbered marker: a filled circle of `color` with a white number,
+    /// centered on `center` (top-left image coordinates). 1–3 digits are
+    /// scaled to fit inside the circle.
+    static func drawNumberMarker(_ img: CGImage, center: CGPoint, number: Int, diameter: CGFloat, color: CGColor) -> CGImage? {
+        guard diameter >= 4, let ctx = context(width: img.width, height: img.height) else { return nil }
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
+        let c = CGPoint(x: center.x, y: CGFloat(img.height) - center.y)
+        let r = diameter / 2
+        let circle = CGRect(x: c.x - r, y: c.y - r, width: diameter, height: diameter)
+
+        // Disc with a soft shadow, then a thin white rim for contrast on any background.
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -max(1, diameter / 30)),
+                      blur: max(1, diameter / 12),
+                      color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.35))
+        ctx.setFillColor(color)
+        ctx.fillEllipse(in: circle)
+        ctx.restoreGState()
+        let rim = max(1, diameter * 0.06)
+        ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.setLineWidth(rim)
+        ctx.strokeEllipse(in: circle.insetBy(dx: rim / 2, dy: rim / 2))
+
+        // Number: start from a size per digit count, then shrink to the inner width.
+        let label = String(number)
+        let factor: CGFloat = label.count <= 1 ? 0.6 : (label.count == 2 ? 0.5 : 0.4)
+        var font = NSFont.monospacedDigitSystemFont(ofSize: diameter * factor, weight: .bold)
+        func attributed(_ f: NSFont) -> NSAttributedString {
+            NSAttributedString(string: label, attributes: [.font: f, .foregroundColor: NSColor.white])
+        }
+        var str = attributed(font)
+        let maxWidth = diameter * 0.72
+        let measured = str.size().width
+        if measured > maxWidth, measured > 0 {
+            font = NSFont.monospacedDigitSystemFont(ofSize: font.pointSize * maxWidth / measured, weight: .bold)
+            str = attributed(font)
+        }
+        let width = str.size().width
+        // Center the digits (baseline to cap height) on the circle's center.
+        let baseline = c.y - font.capHeight / 2
+        let gc = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = gc
+        str.draw(at: NSPoint(x: c.x - width / 2, y: baseline + font.descender))
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    /// True if the file's extension denotes an image type (PNG, JPEG, HEIC…).
+    static func isImageFile(_ url: URL) -> Bool {
+        guard url.isFileURL, let type = UTType(filenameExtension: url.pathExtension) else { return false }
+        return type.conforms(to: .image)
+    }
+
+    /// Full-size image from a file with its EXIF orientation applied.
+    static func loadOriented(_ url: URL) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let size = pixelSize(of: src) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(size.width, size.height),
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }
+
+    /// Downscaled preview of an image file (orientation applied).
+    static func thumbnail(of url: URL, maxPixel: Int) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }
+
+    /// Pixel size of an image file as displayed (width/height swapped for
+    /// rotated EXIF orientations).
+    static func pixelSize(of url: URL) -> (width: Int, height: Int)? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return pixelSize(of: src)
+    }
+
+    private static func pixelSize(of src: CGImageSource) -> (width: Int, height: Int)? {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              w > 0, h > 0 else { return nil }
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        return (5...8).contains(orientation) ? (h, w) : (w, h)
+    }
+
     static func resize(_ img: CGImage, width: Int) -> CGImage? {
         guard width > 0, img.width > 0 else { return nil }
         let height = max(1, Int((Double(img.height) * Double(width) / Double(img.width)).rounded()))

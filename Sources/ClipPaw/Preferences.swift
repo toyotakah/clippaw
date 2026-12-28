@@ -85,6 +85,15 @@ enum PanelFontSize: String, CaseIterable {
     }
 }
 
+/// Where the history panel opens.
+enum PanelPosition: String, CaseIterable {
+    /// At the mouse cursor (original behaviour).
+    case cursor
+    /// Always the same place: centered on the screen with the mouse.
+    case fixed
+    var titleKey: String { "panelPosition." + rawValue }
+}
+
 final class Prefs: ObservableObject {
     static let shared = Prefs()
     private let d = UserDefaults.standard
@@ -149,6 +158,9 @@ final class Prefs: ObservableObject {
     @Published var sampleSnippetsSeeded: Bool { didSet { d.set(sampleSnippetsSeeded, forKey: "sampleSnippetsSeeded") } }
     /// Check GitHub Releases for a new version on launch and every 24 h.
     @Published var autoCheckUpdates: Bool { didSet { d.set(autoCheckUpdates, forKey: "autoCheckUpdates") } }
+    @Published var panelPosition: PanelPosition { didSet { d.set(panelPosition.rawValue, forKey: "panelPosition") } }
+    /// Modifier + ⌫ that deletes selected items in the panel.
+    @Published var deleteShortcut: DeleteShortcut { didSet { d.set(deleteShortcut.rawValue, forKey: "deleteShortcut") } }
 
     // Global shortcuts; nil = off.
     @Published var panelHotKey: HotKeyCombo? { didSet { saveHotKey(panelHotKey, "panelHotKey") } }
@@ -178,6 +190,8 @@ final class Prefs: ObservableObject {
             "autoPaste": true,
             "sampleSnippetsSeeded": false,
             "autoCheckUpdates": true,
+            "panelPosition": PanelPosition.cursor.rawValue,
+            "deleteShortcut": DeleteShortcut.commandDelete.rawValue,
         ])
         Prefs.migrateHotKeys(d)
         maxItems = d.integer(forKey: "maxItems")
@@ -205,6 +219,8 @@ final class Prefs: ObservableObject {
         autoPaste = d.bool(forKey: "autoPaste")
         sampleSnippetsSeeded = d.bool(forKey: "sampleSnippetsSeeded")
         autoCheckUpdates = d.bool(forKey: "autoCheckUpdates")
+        panelPosition = PanelPosition(rawValue: d.string(forKey: "panelPosition") ?? "") ?? .cursor
+        deleteShortcut = DeleteShortcut(rawValue: d.string(forKey: "deleteShortcut") ?? "") ?? .commandDelete
         panelHotKey = Prefs.loadHotKey(d, "panelHotKey", fallback: HotKeyCombo.defaultPanel)
         resumeEditHotKey = Prefs.loadHotKey(d, "resumeEditHotKey", fallback: HotKeyCombo.defaultResumeEdit)
         editHotKey = Prefs.loadHotKey(d, "editHotKey", fallback: HotKeyCombo.defaultEdit)

@@ -89,6 +89,15 @@ enum SettingsPage: String, CaseIterable, Identifiable {
             ShortcutRow(title: L10n.t("settings.hkOCR"), detail: L10n.t("settings.hkOCRHelp"),
                         combo: $prefs.ocrHotKey, defaultCombo: HotKeyCombo.defaultOCR)
             subToggle(L10n.t("settings.ocrSound"), detail: nil, isOn: $prefs.ocrSound)
+            VStack(alignment: .leading, spacing: 2) {
+                Picker(L10n.t("settings.deleteShortcut"), selection: $prefs.deleteShortcut) {
+                    ForEach(DeleteShortcut.allCases, id: \.self) { s in
+                        Text(L10n.t(s.titleKey)).tag(s)
+                    }
+                }
+                Text(L10n.t("settings.deleteShortcutHelp")).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             DisclosureGroup(L10n.t("settings.panelKeys")) {
                 Text(L10n.t("settings.panelKeysList"))
                     .font(.system(size: 12))
@@ -127,6 +136,16 @@ enum SettingsPage: String, CaseIterable, Identifiable {
                 }
             }
             .pickerStyle(.segmented)
+            VStack(alignment: .leading, spacing: 2) {
+                Picker(L10n.t("settings.panelPosition"), selection: $prefs.panelPosition) {
+                    ForEach(PanelPosition.allCases, id: \.self) { p in
+                        Text(L10n.t(p.titleKey)).tag(p)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(L10n.t("settings.panelPositionHelp")).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Toggle(L10n.t("settings.menuBar"), isOn: $prefs.showMenuBarIcon)
                 if !prefs.showMenuBarIcon {

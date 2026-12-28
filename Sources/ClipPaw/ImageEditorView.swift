@@ -28,7 +28,7 @@ import UniformTypeIdentifiers
 }
 
 enum ImageTool: String, CaseIterable, Identifiable {
-    case pen, highlight, crop, pixelate, text
+    case pen, highlight, crop, pixelate, text, number
     var id: String { rawValue }
 
     var symbol: String {
@@ -38,6 +38,7 @@ enum ImageTool: String, CaseIterable, Identifiable {
         case .crop: return "crop"
         case .pixelate: return "square.grid.3x3.fill"
         case .text: return "textformat"
+        case .number: return "1.circle"
         }
     }
 
@@ -77,6 +78,10 @@ enum ImageExportFormat: String, CaseIterable, Identifiable {
     @PawState private var annotationText = ""
     @PawState private var inkColor: Color = .red
     @PawState private var fontSize: Double = 32
+    /// Number the next marker gets; advances after each placed marker.
+    @PawState private var markerNumber: Int = 1
+    /// Marker diameter in image pixels.
+    @PawState private var markerSize: Double = 40
     @PawState private var resizeWidth: Int = 0
     @PawState private var format: ImageExportFormat = .png
     @PawState private var quality: Double = 0.85
@@ -118,7 +123,7 @@ enum ImageExportFormat: String, CaseIterable, Identifiable {
         .onChange(of: doc.revision) { _, _ in EditorDrafts.shared.updateImage(doc.image, itemID: itemID) }
     }
 
-    // MARK: Toolbar: undo, color, pen, highlighter, crop, pixelate, text, save
+    // MARK: Toolbar: undo, color, pen, highlighter, crop, pixelate, text, number, save
 
     private var toolbar: some View {
         HStack(spacing: 6) {
@@ -144,6 +149,19 @@ enum ImageExportFormat: String, CaseIterable, Identifiable {
                     Text("\(Int(fontSize))pt").font(.system(size: 11)).monospacedDigit()
                 }
                 .fixedSize()
+            }
+
+            if tool == .number {
+                Stepper(value: $markerNumber, in: 1...999) {
+                    Text("#\(markerNumber)").font(.system(size: 11)).monospacedDigit()
+                }
+                .fixedSize()
+                .help(L10n.t("img.numberStartHelp"))
+                Stepper(value: $markerSize, in: 16...200, step: 4) {
+                    Text("⌀\(Int(markerSize))").font(.system(size: 11)).monospacedDigit()
+                }
+                .fixedSize()
+                .help(L10n.t("img.numberSizeHelp"))
             }
 
             Spacer(minLength: 4)
@@ -220,7 +238,7 @@ enum ImageExportFormat: String, CaseIterable, Identifiable {
                     }
                     .stroke(inkColor, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
                 }
-                if let s = dragStart, let c = dragCurrent, tool != .text, tool != .pen {
+                if let s = dragStart, let c = dragCurrent, tool != .text, tool != .pen, tool != .number {
                     let r = CGRect(x: min(s.x, c.x), y: min(s.y, c.y), width: abs(c.x - s.x), height: abs(c.y - s.y))
                     Rectangle()
                         .fill(tool == .highlight ? inkColor.opacity(0.35) : Color.accentColor.opacity(0.12))
@@ -267,6 +285,13 @@ enum ImageExportFormat: String, CaseIterable, Identifiable {
             let color = inkNSColor
             let size = CGFloat(fontSize)
             doc.apply { ImageOps.drawText($0, text: text, at: b, fontSize: size, color: color) }
+        case .number:
+            let n = markerNumber
+            let diameter = CGFloat(markerSize)
+            let color = inkNSColor.cgColor
+            let before = doc.revision
+            doc.apply { ImageOps.drawNumberMarker($0, center: b, number: n, diameter: diameter, color: color) }
+            if doc.revision != before { markerNumber = min(n + 1, 999) }
         case .crop, .highlight, .pixelate:
             let rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
             guard rect.width >= 3, rect.height >= 3 else { return }

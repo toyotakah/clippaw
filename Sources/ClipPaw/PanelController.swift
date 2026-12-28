@@ -161,6 +161,11 @@ final class PreviewPanel: NSPanel {
         if let vf = screen?.visibleFrame {
             size.height = min(size.height, vf.height)
             size.width = min(size.width, vf.width)
+            if Prefs.shared.panelPosition == .fixed {
+                // Same spot every time: centered on the screen with the mouse.
+                origin = NSPoint(x: (vf.midX - size.width / 2).rounded(),
+                                 y: (vf.midY - size.height / 2).rounded())
+            }
             origin.x = min(max(origin.x, vf.minX + 4), vf.maxX - size.width - 4)
             origin.y = min(max(origin.y, vf.minY + 4), vf.maxY - size.height - 4)
         }
@@ -350,6 +355,14 @@ final class PreviewPanel: NSPanel {
     func handleKey(_ e: NSEvent) -> Bool {
         guard let p = panel, p.isVisible, e.window === p else { return false }
         if isPanelHotKey(e) { return true }
+        // "." during the hotkey gesture: close without pasting. Only the
+        // gesture's own held modifiers (e.g. ⌘⇧ of ⌘⇧V) may be down;
+        // any other ⌘/⌥/⌃ falls through to normal handling.
+        if e.keyCode == 47, cycleTimer != nil || cycleCount > 0,
+           e.modifierFlags.intersection([.command, .option, .control]).subtracting(cycleMask).isEmpty {
+            hide()
+            return true
+        }
         // Any other key while the hotkey gesture is active: the user took over.
         cancelCycle()
         // Let the input method finish composing (Japanese IME) first.
@@ -370,8 +383,11 @@ final class PreviewPanel: NSPanel {
         case 48: // Tab: next / previous chip
             model.cycleSource(mods.contains(.shift) ? -1 : 1)
             return true
-        case 51, 117: // ⌫ / ⌦: ⌘⌫ always, plain ⌫ only with an empty search field
-            if mods.contains(.command) || model.query.isEmpty {
+        case 51, 117: // ⌫ / ⌦: chosen modifier (⌘⌫ default) always, plain ⌫ only with an empty search field
+            if Prefs.shared.deleteShortcut.deletes(command: mods.contains(.command),
+                                                   option: mods.contains(.option),
+                                                   control: mods.contains(.control),
+                                                   queryIsEmpty: model.query.isEmpty) {
                 deleteSelection(); return true
             }
             return false

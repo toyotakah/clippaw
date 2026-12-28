@@ -434,18 +434,39 @@ import UniformTypeIdentifiers
         let pb = NSPasteboard.general
         guard PasteService.hasAccessibility else {
             // Without Accessibility we can't send ⌘C: edit the current clipboard instead.
-            showTextEditor(text: pb.string(forType: .string) ?? "", itemID: nil, target: target)
+            openSelectionEditor(pasteboard: pb, target: target)
             return
         }
         // Wait for the user to let go of the hotkey modifiers so the target app sees a clean ⌘C.
         PasteService.whenModifiersReleased {
             PasteService.sendCopy()
             mainAfter(0.3) {
-                // If nothing was selected the clipboard is unchanged; we then edit its current text.
-                let text = NSPasteboard.general.string(forType: .string) ?? ""
-                AppController.shared.showTextEditor(text: text, itemID: nil, target: target)
+                // If nothing was selected the clipboard is unchanged; we then edit its current contents.
+                AppController.shared.openSelectionEditor(pasteboard: NSPasteboard.general, target: target)
             }
         }
+    }
+
+    /// A single image file on the pasteboard (e.g. selected in Finder) opens
+    /// in the image editor; anything else opens its text in the text editor.
+    private func openSelectionEditor(pasteboard pb: NSPasteboard, target: NSRunningApplication?) {
+        if let url = singleImageFileURL(on: pb) {
+            if let cg = ImageOps.loadOriented(url) {
+                showImageEditor(image: cg, itemID: nil, target: target)
+            } else {
+                NSSound.beep()
+                HUD.show(L10n.t("hud.imageOpenFailed"), symbol: "exclamationmark.triangle")
+            }
+            return
+        }
+        showTextEditor(text: pb.string(forType: .string) ?? "", itemID: nil, target: target)
+    }
+
+    private func singleImageFileURL(on pb: NSPasteboard) -> URL? {
+        let urls = pb.readObjects(forClasses: [NSURL.self],
+                                  options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard urls.count == 1, let url = urls.first, ImageOps.isImageFile(url) else { return nil }
+        return url
     }
 
     // MARK: Resume editing (default ⇧⌘E)

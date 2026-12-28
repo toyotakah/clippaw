@@ -518,3 +518,81 @@ enum SyncMerge {
         return b.allSatisfy { byID[$0.id] == $0 }
     }
 }
+
+/// Text-recognition languages for OCR, derived from the user's preferred
+/// languages (`Locale.preferredLanguages`). Languages the recognizer
+/// can't use are ignored; Japanese and English always follow.
+enum OCRLanguages {
+    static let maxCount = 5
+    static let fallback = ["ja-JP", "en-US"]
+
+    /// Recognition language for one BCP 47 identifier ("ko-KR",
+    /// "zh-Hant-TW", "zh_CN", "ja-JP@calendar=japanese"), or nil.
+    static func recognitionLanguage(for identifier: String) -> String? {
+        let base = identifier.split(separator: "@", maxSplits: 1).first.map(String.init) ?? identifier
+        let parts = base.split(whereSeparator: { $0 == "-" || $0 == "_" }).map(String.init)
+        guard let language = parts.first?.lowercased(), !language.isEmpty else { return nil }
+        var script: String?
+        var region: String?
+        for p in parts.dropFirst() {
+            if p.count == 4, p.allSatisfy({ $0.isLetter }) {
+                if script == nil { script = p.capitalized }
+            } else if (p.count == 2 && p.allSatisfy({ $0.isLetter })) || (p.count == 3 && p.allSatisfy({ $0.isNumber })) {
+                if region == nil { region = p.uppercased() }
+            }
+        }
+        switch language {
+        case "ja": return "ja-JP"
+        case "en": return "en-US"
+        case "ko": return "ko-KR"
+        case "de": return "de-DE"
+        case "fr": return "fr-FR"
+        case "zh":
+            if script == "Hant" { return "zh-Hant" }
+            if script == "Hans" { return "zh-Hans" }
+            if let region, ["TW", "HK", "MO"].contains(region) { return "zh-Hant" }
+            return "zh-Hans"
+        default: return nil
+        }
+    }
+
+    /// Languages from `preferred` first (in order), then ja-JP / en-US,
+    /// without duplicates, at most `maxCount`.
+    static func recognitionLanguages(preferred: [String]) -> [String] {
+        var result: [String] = []
+        for lang in preferred.compactMap(recognitionLanguage(for:)) + fallback where !result.contains(lang) {
+            result.append(lang)
+        }
+        return Array(result.prefix(maxCount))
+    }
+}
+
+/// Which ⌫ combination deletes the selected items in the panel.
+enum DeleteShortcut: String, CaseIterable {
+    /// ⌘⌫ (the original behaviour, default).
+    case commandDelete
+    /// ⌃⌫
+    case controlDelete
+    /// ⌥⌫
+    case optionDelete
+
+    var titleKey: String { "deleteShortcut." + rawValue }
+
+    /// Whether ⌫ / ⌦ with these modifiers deletes the selection.
+    /// - The chosen modifier always deletes.
+    /// - Plain ⌫ deletes while the search field is empty.
+    /// - Another of ⌘/⌥/⌃ never deletes for the ⌃/⌥ choices (it goes to the
+    ///   search field as a text edit). For ⌘⌫ the original rule is kept
+    ///   unchanged: any ⌫ deletes while the search field is empty.
+    func deletes(command: Bool, option: Bool, control: Bool, queryIsEmpty: Bool) -> Bool {
+        let chosenHeld: Bool
+        switch self {
+        case .commandDelete: chosenHeld = command
+        case .controlDelete: chosenHeld = control
+        case .optionDelete: chosenHeld = option
+        }
+        if chosenHeld { return true }
+        if self == .commandDelete { return queryIsEmpty }
+        return queryIsEmpty && !command && !option && !control
+    }
+}
