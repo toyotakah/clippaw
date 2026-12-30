@@ -16,8 +16,36 @@ jobs:
       - name: Run tests
         run: swift test
 
+      - name: Import signing certificate (if configured)
+        env:
+          P12_B64: ${{ secrets.CLIPPAW_SIGNING_P12 }}
+          P12_PASS: ${{ secrets.CLIPPAW_SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$P12_B64" ]; then
+            echo "No signing secret: ad-hoc build, draft release."
+            echo "SIGNED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KPASS="$(uuidgen)"
+          security create-keychain -p "$KPASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KPASS" "$KEYCHAIN"
+          printf '%s' "$P12_B64" | base64 -d > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KEYCHAIN" -P "$P12_PASS" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/signing.p12"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KPASS" "$KEYCHAIN" >/dev/null
+          security find-identity -p codesigning "$KEYCHAIN"
+          echo "SIGNED=1" >> "$GITHUB_ENV"
+
       - name: Build ClipPaw.app
-        run: bash build-app.sh
+        run: |
+          if [ "$SIGNED" = "1" ]; then
+            CLIPPAW_SIGN_IDENTITY="ClipPaw Signing" bash build-app.sh
+          else
+            bash build-app.sh
+          fi
 
       - name: Check version matches tag
         run: |
@@ -68,14 +96,15 @@ jobs:
           else
             NOTES=(--generate-notes)
           fi
-          # 下書きで作成する。CI のアドホック署名アセットを公開前に
-          # ローカル署名版（sign-release.command）で上書きし、手動で公開する。
-          # 秘密鍵は開発者の Mac のキーチェーンから出さない。
+          # 署名済みならそのまま公開。未署名（Secrets未設定）なら下書きにし、
+          # ローカル署名版（sign-release.command）で上書きして手動公開する。
+          DRAFT=()
+          if [ "$SIGNED" != "1" ]; then DRAFT=(--draft); fi
           gh release create "$GITHUB_REF_NAME" \
             "dist/ClipPaw-$VERSION-mac.zip" \
             "dist/ClipPaw-$VERSION.dmg" \
             dist/SHA256SUMS.txt \
             --title "ClipPaw $VERSION" \
             --verify-tag \
-            --draft \
+            "${DRAFT[@]}" \
             "${NOTES[@]}"
