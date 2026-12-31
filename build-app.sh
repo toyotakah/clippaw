@@ -20,11 +20,28 @@ for arg in "$@"; do
   esac
 done
 
-echo "==> swift build -c release"
-swift build -c release
-BIN_DIR="$(swift build -c release --show-bin-path)"
+# CLIPPAW_UNIVERSAL=1 builds a universal (arm64 + x86_64) binary; CI sets
+# this so the release can be built on an Intel runner while still running
+# natively on Apple Silicon.
+if [ "${CLIPPAW_UNIVERSAL:-0}" = "1" ]; then
+  echo "==> swift build -c release (universal arm64+x86_64)"
+  swift build -c release --arch arm64 --arch x86_64
+  BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+else
+  echo "==> swift build -c release"
+  swift build -c release
+  BIN_DIR="$(swift build -c release --show-bin-path)"
+fi
 BIN="$BIN_DIR/$APP_NAME"
 [ -x "$BIN" ] || { echo "binary not found: $BIN" >&2; exit 1; }
+echo "==> binary architectures: $(lipo -archs "$BIN" 2>/dev/null || echo unknown)"
+if [ "${CLIPPAW_UNIVERSAL:-0}" = "1" ]; then
+  ARCHS="$(lipo -archs "$BIN")"
+  case "$ARCHS" in
+    *arm64*x86_64*|*x86_64*arm64*) ;;
+    *) echo "::error::universal build missing an architecture: $ARCHS" >&2; exit 1 ;;
+  esac
+fi
 
 APP="$ROOT/$APP_NAME.app"
 echo "==> assembling $APP"
